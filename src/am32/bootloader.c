@@ -16,6 +16,7 @@
 
 #define AM32_BIT_TIME_US 52u
 #define AM32_HALF_BIT_TIME_US 26u
+#define AM32_BYTE_TIME_US (10u * AM32_BIT_TIME_US)
 #define AM32_ACK 0x30u
 #define AM32_COMMAND_RUN 0x00u
 #define AM32_COMMAND_PROGRAM_FLASH 0x01u
@@ -23,6 +24,7 @@
 #define AM32_COMMAND_SET_BUFFER 0xFEu
 #define AM32_COMMAND_SET_ADDRESS 0xFFu
 #define AM32_PROGRAM_CHUNK_SIZE 256u
+#define AM32_MAX_REPLY_SIZE (AM32_PROGRAM_CHUNK_SIZE + 3u)
 #define AM32_BOOTLOADER_ENTRY_MS 2300u
 #define AM32_RESPONSE_TIMEOUT_US 50000u
 // The AM32 bootloader's sendString() writes a reply back to back: one stop
@@ -37,6 +39,13 @@
 // lets pending interrupts run between them; two bit times keep USB and timer
 // latency low without opening the wait more than needed.
 #define AM32_START_POLL_SLICE_US 100u
+// After a failed reply the ESC may still be sending the rest of it, so the
+// next command waits for the line to stay high this long. Inside a reply the
+// flasher accepts, the longest high stretch is nine high bits (0xFF and its
+// stop bit, 468 us) after a gap under AM32_INTER_BYTE_TIMEOUT_US, about
+// 1.5 ms. Four byte times (2.08 ms) therefore always contain a low bit of a
+// reply still in progress, and cost little on a retry.
+#define AM32_IDLE_LINE_US (4u * AM32_BYTE_TIME_US)
 #define AM32_CONNECT_ATTEMPTS 30u
 #define AM32_PROGRAM_ATTEMPTS 3u
 #define AM32_DEVICE_INFO_SIZE 9u
@@ -49,6 +58,7 @@ typedef enum {
     AM32_REPLY_OK,
     AM32_REPLY_NO_START, // no start bit before the timeout
     AM32_REPLY_FRAMING,  // start bit not held or stop bit low
+    AM32_REPLY_TOO_SLOW, // reply outlasted its whole-reply deadline
     AM32_REPLY_NOT_ACK,  // a whole byte arrived, but it was not ACK
     AM32_REPLY_BAD_CRC,  // read-back CRC did not match its data
     AM32_REPLY_MISMATCH, // read-back data differs from the image
@@ -193,18 +203,59 @@ static am32_reply_result_t __not_in_flash_func(receive_byte)(uint pin, uint8_t *
     return AM32_REPLY_OK;
 }
 
+// Time from a reply's first start edge to the end of its last stop bit that
+// the flasher accepts. Each byte is decoded from its own start edge, so a
+// byte only decodes if the ESC's bit time is within about 5% of ours (the
+// stop-bit sample, 9.5 bits after the edge, must stay inside its bit). A
+// reply that decodes is therefore at most about 5% longer than nominal; one
+// sixteenth (6.25%) covers that, and one inter-byte timeout allows a single
+// stall the per-byte timeout already accepts. A 259-byte read-back gets
+// 144 ms against its nominal 135 ms.
+static uint32_t reply_budget_us(uint32_t length) {
+    uint32_t expected = length * AM32_BYTE_TIME_US;
+    return expected + (expected / 16u) + AM32_INTER_BYTE_TIMEOUT_US;
+}
+
+// Waits, with interrupts enabled, until the line has been high for
+// AM32_IDLE_LINE_US, or for as long as the longest reply can last. An
+// interrupt that hides every low bit of the window only lets a retry start
+// early, and that retry fails and is logged like any other.
+static void wait_for_idle_line(uint pin) {
+    uint32_t start = time_us_32();
+    uint32_t high_since = start;
+    for (;;) {
+        uint32_t now = time_us_32();
+        if (!gpio_get(pin)) {
+            high_since = now;
+        } else if (now - high_since >= AM32_IDLE_LINE_US) {
+            return;
+        }
+        if (now - start >= reply_budget_us(AM32_MAX_REPLY_SIZE) + AM32_IDLE_LINE_US) {
+            return;
+        }
+    }
+}
+
 // Receives a reply with interrupts masked, so an interrupt cannot move the
 // start edge or the sample points. The first byte may take up to
 // AM32_RESPONSE_TIMEOUT_US while the ESC writes flash, so that wait lets
 // interrupts run between short slices. Once the reply has started, its bytes
 // follow back to back with only half a stop bit between the stop-bit sample
-// and the next start edge, so interrupts stay masked until the reply ends or
-// AM32_INTER_BYTE_TIMEOUT_US passes without a start bit.
+// and the next start edge, so interrupts stay masked until the reply ends,
+// AM32_INTER_BYTE_TIMEOUT_US passes without a start bit, or the reply runs
+// past reply_budget_us() from its first start edge.
 //
 // Interrupts are therefore masked for at most one slice plus the reply, plus
 // AM32_INTER_BYTE_TIMEOUT_US if it stops early: about 0.6 ms for an ACK,
 // 5 ms for device info and 136 ms for a 259-byte read-back, comparable to the
-// 134 ms already spent masked while sending a 258-byte SET_BUFFER payload.
+// 134 ms already spent masked while sending a 258-byte SET_BUFFER payload. A
+// reply whose bytes each arrive just inside the inter-byte timeout is cut
+// off by the budget, after about 144 ms for a read-back.
+//
+// The function returns only once the ESC has stopped driving the line: after
+// the last stop bit of a complete reply, or, after a failed one, once the line
+// has stayed idle, so the next command cannot collide with the rest of it.
+//
 // Remaining risk: an interrupt that runs exactly as the first start edge
 // arrives, at a slice boundary or between send_bytes and this function, and
 // lasts longer than about one bit time moves the first byte's sample points
@@ -215,14 +266,24 @@ static am32_reply_t __no_inline_not_in_flash_func(receive_bytes)(uint pin, uint8
                                                                  uint32_t released) {
     uint32_t interrupt_state = save_and_disable_interrupts();
     uint32_t high_at = released;
+    uint32_t latest_start = 0;
     am32_reply_t reply = {AM32_REPLY_OK, 0, 0};
     for (uint16_t i = 0; i < length; ++i) {
         bool first = i == 0;
-        uint32_t edge = 0;
+        uint32_t timeout = first ? AM32_RESPONSE_TIMEOUT_US : AM32_INTER_BYTE_TIMEOUT_US;
         am32_reply_result_t result = AM32_REPLY_NO_START;
-        if (wait_for_start(pin, &interrupt_state, &high_at,
-                           first ? AM32_RESPONSE_TIMEOUT_US : AM32_INTER_BYTE_TIMEOUT_US, first,
-                           &edge)) {
+        if (!first) {
+            int32_t left = (int32_t)(latest_start - time_us_32());
+            if (left < (int32_t)timeout) {
+                timeout = left > 0 ? (uint32_t)left : 0u;
+                result = AM32_REPLY_TOO_SLOW;
+            }
+        }
+        uint32_t edge = 0;
+        if (wait_for_start(pin, &interrupt_state, &high_at, timeout, first, &edge)) {
+            if (first) {
+                latest_start = edge + reply_budget_us(length) - AM32_BYTE_TIME_US;
+            }
             result = receive_byte(pin, &data[i], edge, &high_at);
         }
         if (result != AM32_REPLY_OK) {
@@ -231,6 +292,13 @@ static am32_reply_t __no_inline_not_in_flash_func(receive_bytes)(uint pin, uint8
         }
     }
     restore_interrupts(interrupt_state);
+    if (reply.result == AM32_REPLY_OK) {
+        // The last stop bit ends half a bit after its sample; the other half
+        // bit covers the error in the start-edge estimate.
+        wait_until(high_at + AM32_BIT_TIME_US);
+    } else {
+        wait_for_idle_line(pin);
+    }
     return reply;
 }
 
@@ -360,6 +428,10 @@ static void log_write_failure(uint8_t motor, uint16_t offset, uint8_t attempt, c
     case AM32_REPLY_FRAMING:
         log_warnf("ESC %u offset %u attempt %u/%u: %s framing error (start/stop bit) at byte %u",
                   esc, at, number, AM32_PROGRAM_ATTEMPTS, step, index);
+        break;
+    case AM32_REPLY_TOO_SLOW:
+        log_warnf("ESC %u offset %u attempt %u/%u: %s reply too slow (deadline) at byte %u", esc,
+                  at, number, AM32_PROGRAM_ATTEMPTS, step, index);
         break;
     case AM32_REPLY_NOT_ACK:
         log_warnf("ESC %u offset %u attempt %u/%u: %s replied 0x%02X, not ACK 0x30", esc, at,

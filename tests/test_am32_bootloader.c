@@ -24,6 +24,9 @@
 /* The bootloader erases and writes a page before acknowledging PROGRAM_FLASH,
  * so that reply crosses several of the flasher's masked polling slices. */
 #define PROGRAM_REPLY_US 3000u
+/* Each read-back byte of FAULT_SLOW_READ starts 50 us before the flasher's
+ * inter-byte timeout, counted from its stop-bit sample half a bit earlier. */
+#define SLOW_READ_GAP_US (AM32_INTER_BYTE_TIMEOUT_US - AM32_HALF_BIT_TIME_US - 50u)
 #define MAX_STATUSES 256
 #define MAX_WARNINGS 8
 
@@ -32,19 +35,27 @@ typedef enum { ESC_ABSENT, ESC_PRESENT, ESC_WRONG_TARGET } esc_kind_t;
 /* Misbehaviour after a successful handshake, to exercise failure reports. */
 typedef enum {
     FAULT_NONE,
-    FAULT_SILENT,        /* never replies again */
-    FAULT_BAD_STOP_BIT,  /* replies with a low stop bit */
-    FAULT_NAK_PROGRAM,   /* answers PROGRAM_FLASH with 0xC2, bad command */
-    FAULT_CORRUPT_WRITE, /* flips a bit in byte 5 of every write */
-    FAULT_SHORT_READ,    /* stops a read-back reply after 100 bytes */
+    FAULT_SILENT,            /* never replies again */
+    FAULT_BAD_STOP_BIT,      /* replies with a low stop bit */
+    FAULT_NAK_PROGRAM,       /* answers PROGRAM_FLASH with 0xC2, bad command */
+    FAULT_CORRUPT_WRITE,     /* flips a bit in byte 5 of every write */
+    FAULT_SHORT_READ,        /* stops a read-back reply after 100 bytes */
+    FAULT_SLOW_READ,         /* leaves a gap just inside the inter-byte timeout
+                                between read-back bytes */
+    FAULT_READ_FRAMING_ONCE, /* first read-back has a low stop bit in byte 3,
+                                then sends the rest of it */
 } esc_fault_t;
 
 typedef struct {
     esc_kind_t kind;
     esc_fault_t fault;
     bool response_bad_stop;
-    bool line_high; /* level the Pico drives while the pin is an output */
-    int rx_slot;    /* -1 idle, 0 start bit, 1..8 data bits, 9 stop bit */
+    int response_bad_stop_byte; /* -1, or the one byte with a low stop bit */
+    uint32_t response_gap_us;   /* idle time between reply bytes */
+    bool fault_used;
+    unsigned collisions; /* Pico bits the ESC's own reply pulled low */
+    bool line_high;      /* level the Pico drives while the pin is an output */
+    int rx_slot;         /* -1 idle, 0 start bit, 1..8 data bits, 9 stop bit */
     uint64_t frame_start;
     uint64_t last_stop_end; /* end of the last stop bit the ESC decoded */
     uint8_t rx_value;
@@ -186,6 +197,8 @@ static void respond_after(sim_esc_t *esc, const uint8_t *data, size_t length, ui
     esc->response_start = esc->last_stop_end + delay_us;
     esc->response_seen_low = false;
     esc->response_bad_stop = false;
+    esc->response_bad_stop_byte = -1;
+    esc->response_gap_us = 0;
     if (irq_near_reply_start) {
         raise_interrupt((uint64_t)((int64_t)esc->response_start + irq_reply_offset_us));
     }
@@ -271,6 +284,13 @@ static void process_packet(sim_esc_t *esc) {
         append_crc(response, length);
         response[length + 2] = AM32_ACK;
         respond(esc, response, esc->fault == FAULT_SHORT_READ ? 100 : length + 3);
+        if (esc->fault == FAULT_SLOW_READ) {
+            esc->response_gap_us = SLOW_READ_GAP_US;
+        }
+        if (esc->fault == FAULT_READ_FRAMING_ONCE && !esc->fault_used) {
+            esc->fault_used = true;
+            esc->response_bad_stop_byte = 3;
+        }
         break;
     }
     case AM32_COMMAND_RUN:
@@ -279,6 +299,37 @@ static void process_packet(sim_esc_t *esc) {
     default:
         assert(!"unexpected bootloader command");
     }
+}
+
+/* The ESC sends its reply on its own clock, whatever the Pico does. */
+static uint64_t reply_byte_period(const sim_esc_t *esc) {
+    return UART_BYTE_US + esc->response_gap_us;
+}
+
+static bool esc_transmitting(const sim_esc_t *esc, uint64_t at) {
+    return esc->response_length > 0 && at >= esc->response_start &&
+           at < esc->response_start + esc->response_length * reply_byte_period(esc);
+}
+
+/* Level the ESC drives at `at`; high when it is not transmitting. */
+static bool esc_level(const sim_esc_t *esc, uint64_t at) {
+    if (!esc_transmitting(esc, at)) {
+        return true;
+    }
+    uint64_t elapsed = at - esc->response_start;
+    size_t byte = (size_t)(elapsed / reply_byte_period(esc));
+    uint64_t within = elapsed % reply_byte_period(esc);
+    if (within >= UART_BYTE_US) {
+        return true; /* gap between bytes */
+    }
+    uint32_t slot = (uint32_t)within / AM32_BIT_TIME_US;
+    if (slot == 0) {
+        return false;
+    }
+    if (slot > 8) {
+        return !esc->response_bad_stop && esc->response_bad_stop_byte != (int)byte;
+    }
+    return ((esc->response[byte] >> (slot - 1)) & 1u) != 0;
 }
 
 /* Sample the Pico's output like a UART receiver: mid-bit points timed from
@@ -329,9 +380,7 @@ void gpio_set_dir(uint pin, bool out) {
     take_pending_interrupt();
     driving_line();
     sim_esc_t *esc = &escs[pin];
-    if (out) {
-        esc->response_length = 0;
-    } else if (pin_output[pin]) {
+    if (!out && pin_output[pin]) {
         sample_until(esc, now_us);
         assert(esc->rx_slot == -1);
         if (esc->kind != ESC_ABSENT && (esc->packet_length > 0 || esc->framing_errors > 0)) {
@@ -350,6 +399,12 @@ void gpio_put(uint pin, bool value) {
     driving_line();
     sim_esc_t *esc = &escs[pin];
     sample_until(esc, now_us);
+    /* The bus is wired-AND. A low bit driven over the ESC's own reply
+     * corrupts both, and the ESC, busy sending, drops the whole command. */
+    if (pin_output[pin] && !value && esc_transmitting(esc, now_us)) {
+        esc->collisions++;
+        esc->framing_errors++;
+    }
     if (pin_output[pin] && esc->rx_slot == -1 && esc->line_high && !value) {
         esc->rx_slot = 0;
         esc->rx_value = 0;
@@ -360,22 +415,8 @@ void gpio_put(uint pin, bool value) {
 }
 
 static bool line_level(const sim_esc_t *esc, uint pin, uint64_t at) {
-    if (pin_output[pin] || esc->response_length == 0 || at < esc->response_start) {
-        return true;
-    }
-    uint64_t elapsed = at - esc->response_start;
-    size_t byte = (size_t)(elapsed / UART_BYTE_US);
-    if (byte >= esc->response_length) {
-        return true;
-    }
-    uint32_t slot = (uint32_t)(elapsed % UART_BYTE_US) / AM32_BIT_TIME_US;
-    if (slot == 0) {
-        return false;
-    }
-    if (slot > 8) {
-        return !esc->response_bad_stop;
-    }
-    return ((esc->response[byte] >> (slot - 1)) & 1u) != 0;
+    bool pico_level = !pin_output[pin] || esc->line_high;
+    return pico_level && esc_level(esc, at);
 }
 
 bool gpio_get(uint pin) {
@@ -546,6 +587,7 @@ static void assert_full_bank_flashes(void) {
     for (uint8_t motor = 0; motor < NUM_MOTORS; ++motor) {
         assert(memcmp(escs[motor_pins[motor]].flash, image, TEST_IMAGE_SIZE) == 0);
         assert(escs[motor_pins[motor]].writes == (TEST_IMAGE_SIZE + 255u) / 256u);
+        assert(escs[motor_pins[motor]].collisions == 0);
     }
 }
 
@@ -680,6 +722,58 @@ static void test_reply_that_stops_early_releases_interrupts_quickly(void) {
            short_reply_us + AM32_INTER_BYTE_TIMEOUT_US + AM32_START_POLL_SLICE_US);
 }
 
+/* A reply whose bytes each start just inside the inter-byte timeout would
+ * keep interrupts masked for 374 ms on a read-back. It is cut off once it
+ * outlasts its nominal length by more than the clock tolerance and one
+ * stall, counted from its first start edge. Such a stream also outlasts the
+ * idle wait, which is bounded by the longest valid reply, so the retries
+ * meet the rest of it and fail too. */
+static void test_slow_reply_is_cut_off_at_its_deadline(void) {
+    esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_ABSENT, ESC_ABSENT, ESC_ABSENT,
+                                    ESC_ABSENT,  ESC_ABSENT, ESC_ABSENT, ESC_ABSENT};
+    reset_bench(kinds);
+    escs[motor_pins[0]].fault = FAULT_SLOW_READ;
+    esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
+    uint8_t failed_motor = UINT8_MAX;
+    bool modified = false;
+
+    assert(!flash(&error, &failed_motor, &modified));
+    assert(error != ESC_FIRMWARE_UPDATE_ERROR_NONE && failed_motor == 0);
+    uint32_t nominal = (AM32_PROGRAM_CHUNK_SIZE + 3u) * UART_BYTE_US;
+    uint32_t budget = nominal + nominal / 16u + AM32_INTER_BYTE_TIMEOUT_US;
+    /* The last byte that may start is the one that still ends in budget. */
+    unsigned cut_at = (budget - UART_BYTE_US) / (UART_BYTE_US + SLOW_READ_GAP_US) + 1u;
+    char expected[LOG_MAX_MESSAGE_SIZE + 1];
+    (void)snprintf(expected, sizeof(expected),
+                   "ESC 1 offset 0 attempt 1/3: verify reply too slow (deadline) at byte %u",
+                   cut_at);
+    assert(warning_count == AM32_PROGRAM_ATTEMPTS && strcmp(warnings[0], expected) == 0);
+    assert(longest_masked_listen_us <= budget + AM32_START_POLL_SLICE_US);
+}
+
+/* A framing error early in a 259-byte read-back ends the Pico's reply while
+ * the ESC keeps sending the rest for another 130 ms. A retry that drives the
+ * wire then collides with it and is lost. The flasher waits for the line to
+ * go idle, so the retry gets through. */
+static void test_retry_waits_for_the_rest_of_a_failed_reply(void) {
+    esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_ABSENT, ESC_ABSENT, ESC_ABSENT,
+                                    ESC_ABSENT,  ESC_ABSENT, ESC_ABSENT, ESC_ABSENT};
+    reset_bench(kinds);
+    sim_esc_t *esc = &escs[motor_pins[0]];
+    esc->fault = FAULT_READ_FRAMING_ONCE;
+    esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_VERIFY;
+    uint8_t failed_motor = 0;
+    bool modified = false;
+
+    bool flashed = flash(&error, &failed_motor, &modified);
+    assert(esc->collisions == 0);
+    assert(flashed && error == ESC_FIRMWARE_UPDATE_ERROR_NONE);
+    assert(memcmp(esc->flash, image, TEST_IMAGE_SIZE) == 0 && esc->running);
+    assert(warning_count == 1);
+    assert(strcmp(warnings[0], "ESC 1 offset 0 attempt 1/3: verify framing error "
+                               "(start/stop bit) at byte 3") == 0);
+}
+
 int main(void) {
     for (size_t i = 0; i < TEST_IMAGE_SIZE; ++i) {
         image[i] = (uint8_t)(i * 7u + 3u);
@@ -695,6 +789,8 @@ int main(void) {
     test_reply_starting_during_an_interrupt_between_slices();
     test_failed_writes_log_the_step_and_reply();
     test_reply_that_stops_early_releases_interrupts_quickly();
+    test_slow_reply_is_cut_off_at_its_deadline();
+    test_retry_waits_for_the_rest_of_a_failed_reply();
     puts("AM32 bootloader tests passed");
     return 0;
 }
