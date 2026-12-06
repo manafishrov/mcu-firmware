@@ -112,8 +112,10 @@ static void __no_inline_not_in_flash_func(send_bytes)(uint pin, const uint8_t *d
         edge += AM32_BIT_TIME_US;
         wait_until(edge);
     }
-    restore_interrupts(interrupt_state);
+    // Release the wire before an interrupt can delay it: the ESC may start
+    // its reply right after the last stop bit and must not meet a driven line.
     set_receive(pin);
+    restore_interrupts(interrupt_state);
 }
 
 static am32_reply_result_t __no_inline_not_in_flash_func(receive_byte)(uint pin, uint8_t *value,
