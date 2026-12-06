@@ -8,6 +8,7 @@
  */
 #ifdef AM32_BOOTLOADER_TEST
 #include <assert.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -21,11 +22,23 @@
 #define UART_BYTE_US (10u * AM32_BIT_TIME_US)
 #define TURNAROUND_US 20u
 #define MAX_STATUSES 256
+#define MAX_WARNINGS 8
 
 typedef enum { ESC_ABSENT, ESC_PRESENT, ESC_WRONG_TARGET } esc_kind_t;
 
+/* Misbehaviour after a successful handshake, to exercise failure reports. */
+typedef enum {
+    FAULT_NONE,
+    FAULT_SILENT,        /* never replies again */
+    FAULT_BAD_STOP_BIT,  /* replies with a low stop bit */
+    FAULT_NAK_PROGRAM,   /* answers PROGRAM_FLASH with 0xC2, bad command */
+    FAULT_CORRUPT_WRITE, /* flips a bit in byte 5 of every write */
+} esc_fault_t;
+
 typedef struct {
     esc_kind_t kind;
+    esc_fault_t fault;
+    bool response_bad_stop;
     bool line_high; /* level the Pico drives while the pin is an output */
     int rx_slot;    /* -1 idle, 0 start bit, 1..8 data bits, 9 stop bit */
     uint64_t frame_start;
@@ -60,6 +73,16 @@ static bool pin_output[PIN_COUNT];
 static sim_esc_t escs[PIN_COUNT];
 static status_record_t statuses[MAX_STATUSES];
 static size_t status_count;
+static char warnings[MAX_WARNINGS][LOG_MAX_MESSAGE_SIZE + 1];
+static size_t warning_count;
+
+void log_warnf(const char *format, ...) {
+    assert(warning_count < MAX_WARNINGS);
+    va_list args;
+    va_start(args, format);
+    (void)vsnprintf(warnings[warning_count++], sizeof(warnings[0]), format, args);
+    va_end(args);
+}
 
 void esc_firmware_update_send_status(esc_firmware_update_status_t status, uint8_t motor,
                                      esc_firmware_update_error_t error, uint32_t value) {
@@ -94,6 +117,7 @@ static void respond(sim_esc_t *esc, const uint8_t *data, size_t length) {
     memcpy(esc->response, data, length);
     esc->response_length = length;
     esc->response_start = now_us + TURNAROUND_US;
+    esc->response_bad_stop = false;
 }
 
 static void respond_ack(sim_esc_t *esc) {
@@ -122,6 +146,9 @@ static void process_packet(sim_esc_t *esc) {
         respond(esc, info, sizeof(info));
         return;
     }
+    if (esc->fault == FAULT_SILENT) {
+        return;
+    }
     if (!packet_crc_ok(esc)) {
         const uint8_t bad_crc = 0xC1u;
         esc->expect_payload = false;
@@ -147,7 +174,15 @@ static void process_packet(sim_esc_t *esc) {
     case AM32_COMMAND_PROGRAM_FLASH: {
         size_t offset = (size_t)esc->address - 0x1000u;
         assert(offset + esc->buffer_length <= TEST_IMAGE_SIZE);
+        if (esc->fault == FAULT_NAK_PROGRAM) {
+            const uint8_t bad_command = 0xC2u;
+            respond(esc, &bad_command, 1);
+            break;
+        }
         memcpy(&esc->flash[offset], esc->buffer, esc->buffer_length);
+        if (esc->fault == FAULT_CORRUPT_WRITE) {
+            esc->flash[offset + 5] ^= 0x01u;
+        }
         esc->writes++;
         respond_ack(esc);
         break;
@@ -205,6 +240,14 @@ void gpio_init(uint pin) {
     pin_output[pin] = false;
 }
 
+static void process_command(sim_esc_t *esc) {
+    bool handshake = esc->packet_length == 17;
+    process_packet(esc);
+    if (!handshake && esc->fault == FAULT_BAD_STOP_BIT) {
+        esc->response_bad_stop = true;
+    }
+}
+
 void gpio_set_dir(uint pin, bool out) {
     sim_esc_t *esc = &escs[pin];
     if (out) {
@@ -213,7 +256,7 @@ void gpio_set_dir(uint pin, bool out) {
         sample_until(esc, now_us);
         assert(esc->rx_slot == -1);
         if (esc->kind != ESC_ABSENT && (esc->packet_length > 0 || esc->framing_errors > 0)) {
-            process_packet(esc);
+            process_command(esc);
         }
         esc->packet_length = 0;
         esc->framing_errors = 0;
@@ -252,7 +295,7 @@ bool gpio_get(uint pin) {
         return false;
     }
     if (slot > 8) {
-        return true;
+        return !esc->response_bad_stop;
     }
     return ((esc->response[byte] >> (slot - 1)) & 1u) != 0;
 }
@@ -263,6 +306,7 @@ static void reset_bench(const esc_kind_t kinds[NUM_MOTORS]) {
     memset(escs, 0, sizeof(escs));
     memset(pin_output, 0, sizeof(pin_output));
     status_count = 0;
+    warning_count = 0;
     now_us = 0;
     io_cost_us = 0;
     for (uint pin = 0; pin < PIN_COUNT; ++pin) {
@@ -321,6 +365,7 @@ static void test_flashes_only_the_escs_that_answer(void) {
     }
     assert(count_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_SKIPPED, 7) == 0);
     assert(count_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_DONE, 7) == 1);
+    assert(warning_count == 0);
     /* Every skip is reported during the pre-write check, before any write. */
     size_t first_begin = first_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_BEGIN);
     for (size_t i = first_begin; i < status_count; ++i) {
@@ -359,6 +404,9 @@ static void test_wrong_target_stops_the_bank_before_any_write(void) {
     assert(escs[motor_pins[0]].writes == 0 && escs[motor_pins[0]].running);
     assert(escs[motor_pins[7]].writes == 0);
     assert(first_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_BEGIN) == status_count);
+    assert(warning_count == 1);
+    assert(strcmp(warnings[0], "ESC 8 bootloader is not the supported target; device info "
+                               "34 37 31 15 1F 00 00 01 30") == 0);
 }
 
 static void test_full_bank_flashes_every_esc_without_skips(void) {
@@ -377,6 +425,7 @@ static void test_full_bank_flashes_every_esc_without_skips(void) {
         assert(escs[motor_pins[motor]].running);
         assert(count_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_DONE, motor) == 1);
     }
+    assert(warning_count == 0);
 }
 
 static void assert_full_bank_flashes(void) {
@@ -413,6 +462,47 @@ static void test_bit_timing_survives_timer_wrap(void) {
     assert_full_bank_flashes();
 }
 
+typedef struct {
+    esc_fault_t fault;
+    esc_firmware_update_error_t error;
+    const char *detail;
+} failure_case_t;
+
+/* A failed chunk reports one line per attempt naming the ESC, offset,
+ * attempt, step and reply, while the USB status keeps its meaning. */
+static void test_failed_writes_log_the_step_and_reply(void) {
+    const failure_case_t cases[] = {
+        {FAULT_SILENT, ESC_FIRMWARE_UPDATE_ERROR_PROGRAM,
+         "set_address got no reply (no start bit) at byte 0"},
+        {FAULT_BAD_STOP_BIT, ESC_FIRMWARE_UPDATE_ERROR_PROGRAM,
+         "set_address framing error (start/stop bit) at byte 0"},
+        {FAULT_NAK_PROGRAM, ESC_FIRMWARE_UPDATE_ERROR_PROGRAM,
+         "program replied 0xC2, not ACK 0x30"},
+        {FAULT_CORRUPT_WRITE, ESC_FIRMWARE_UPDATE_ERROR_VERIFY,
+         "verify read-back differs at byte 5 (0x27)"},
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+        esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT,
+                                        ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT};
+        reset_bench(kinds);
+        escs[motor_pins[2]].fault = cases[c].fault;
+        esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
+        uint8_t failed_motor = 0;
+        bool modified = false;
+
+        assert(!flash(&error, &failed_motor, &modified));
+        assert(error == cases[c].error && failed_motor == 2 && modified);
+        assert(statuses[status_count - 1].status == ESC_FIRMWARE_UPDATE_STATUS_MOTOR_BEGIN);
+        assert(warning_count == AM32_PROGRAM_ATTEMPTS);
+        for (unsigned attempt = 0; attempt < AM32_PROGRAM_ATTEMPTS; ++attempt) {
+            char expected[LOG_MAX_MESSAGE_SIZE + 1];
+            (void)snprintf(expected, sizeof(expected), "ESC 3 offset 0 attempt %u/3: %s",
+                           attempt + 1u, cases[c].detail);
+            assert(strcmp(warnings[attempt], expected) == 0);
+        }
+    }
+}
+
 int main(void) {
     for (size_t i = 0; i < TEST_IMAGE_SIZE; ++i) {
         image[i] = (uint8_t)(i * 7u + 3u);
@@ -423,6 +513,7 @@ int main(void) {
     test_full_bank_flashes_every_esc_without_skips();
     test_bit_timing_does_not_accumulate_per_bit_overhead();
     test_bit_timing_survives_timer_wrap();
+    test_failed_writes_log_the_step_and_reply();
     puts("AM32 bootloader tests passed");
     return 0;
 }

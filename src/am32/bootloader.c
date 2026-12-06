@@ -1,5 +1,6 @@
 #include "bootloader.h"
 #include "esc_firmware/update.h"
+#include "log.h"
 #include "motors.h"
 #include <hardware/gpio.h>
 #include <hardware/sync.h>
@@ -30,6 +31,22 @@
 #define AM32_BOOTLOADER_PROTOCOL_MIN 1u
 #define AM32_EXPECTED_PIN_CODE 0x14u
 #define AM32_EXPECTED_FLASH_SIZE 0x1Fu
+
+// Outcome of one bootloader reply, kept so a failed write can be explained.
+typedef enum {
+    AM32_REPLY_OK,
+    AM32_REPLY_NO_START, // no start bit before the timeout
+    AM32_REPLY_FRAMING,  // start bit not held or stop bit low
+    AM32_REPLY_NOT_ACK,  // a whole byte arrived, but it was not ACK
+    AM32_REPLY_BAD_CRC,  // read-back CRC did not match its data
+    AM32_REPLY_MISMATCH, // read-back data differs from the image
+} am32_reply_result_t;
+
+typedef struct {
+    am32_reply_result_t result;
+    uint8_t byte;   // received byte for AM32_REPLY_NOT_ACK
+    uint16_t index; // reply byte index for multi-byte replies
+} am32_reply_t;
 
 static const uint motor_pins[NUM_MOTORS] = {
     MOTOR0_PIN_BASE, MOTOR0_PIN_BASE + 1, MOTOR0_PIN_BASE + 2, MOTOR0_PIN_BASE + 3,
@@ -99,12 +116,12 @@ static void __no_inline_not_in_flash_func(send_bytes)(uint pin, const uint8_t *d
     set_receive(pin);
 }
 
-static bool __no_inline_not_in_flash_func(receive_byte)(uint pin, uint8_t *value,
-                                                        uint32_t timeout_us) {
+static am32_reply_result_t __no_inline_not_in_flash_func(receive_byte)(uint pin, uint8_t *value,
+                                                                       uint32_t timeout_us) {
     uint32_t start = time_us_32();
     while (gpio_get(pin)) {
         if (time_us_32() - start >= timeout_us) {
-            return false;
+            return AM32_REPLY_NO_START;
         }
     }
 
@@ -115,7 +132,7 @@ static bool __no_inline_not_in_flash_func(receive_byte)(uint pin, uint8_t *value
     wait_until(sample);
     if (gpio_get(pin)) {
         restore_interrupts(interrupt_state);
-        return false;
+        return AM32_REPLY_FRAMING;
     }
 
     uint8_t received = 0;
@@ -131,38 +148,45 @@ static bool __no_inline_not_in_flash_func(receive_byte)(uint pin, uint8_t *value
     bool stop_bit = gpio_get(pin);
     restore_interrupts(interrupt_state);
     if (!stop_bit) {
-        return false;
+        return AM32_REPLY_FRAMING;
     }
 
     *value = received;
-    return true;
+    return AM32_REPLY_OK;
 }
 
-static bool receive_bytes(uint pin, uint8_t *data, size_t length, uint32_t first_timeout_us) {
-    for (size_t i = 0; i < length; ++i) {
-        uint32_t timeout = i == 0 ? first_timeout_us : AM32_RESPONSE_TIMEOUT_US;
-        if (!receive_byte(pin, &data[i], timeout)) {
-            return false;
+// Between bytes only half a stop bit remains to catch the next start edge,
+// so the loop that calls receive_byte stays in RAM as well.
+static am32_reply_t __no_inline_not_in_flash_func(receive_bytes)(uint pin, uint8_t *data,
+                                                                 uint16_t length) {
+    for (uint16_t i = 0; i < length; ++i) {
+        am32_reply_result_t result = receive_byte(pin, &data[i], AM32_RESPONSE_TIMEOUT_US);
+        if (result != AM32_REPLY_OK) {
+            return (am32_reply_t){result, 0, i};
         }
     }
-    return true;
+    return (am32_reply_t){AM32_REPLY_OK, 0, 0};
 }
 
-static bool receive_expected(uint pin, uint8_t expected, uint32_t timeout_us) {
+static am32_reply_t receive_ack(uint pin) {
     uint8_t response = 0;
-    return receive_byte(pin, &response, timeout_us) && response == expected;
+    am32_reply_t reply = receive_bytes(pin, &response, 1);
+    if (reply.result == AM32_REPLY_OK && response != AM32_ACK) {
+        reply = (am32_reply_t){AM32_REPLY_NOT_ACK, response, 0};
+    }
+    return reply;
 }
 
-static bool set_address(uint pin, uint16_t address) {
+static am32_reply_t set_address(uint pin, uint16_t address) {
     uint8_t packet[6] = {
         AM32_COMMAND_SET_ADDRESS, 0, (uint8_t)(address >> 8), (uint8_t)address, 0, 0,
     };
     append_crc(packet, 4);
     send_bytes(pin, packet, sizeof(packet));
-    return receive_expected(pin, AM32_ACK, AM32_RESPONSE_TIMEOUT_US);
+    return receive_ack(pin);
 }
 
-static bool set_buffer(uint pin, const uint8_t *data, uint16_t length) {
+static am32_reply_t set_buffer(uint pin, const uint8_t *data, uint16_t length) {
     uint8_t command[6] = {
         AM32_COMMAND_SET_BUFFER, 0, length == AM32_PROGRAM_CHUNK_SIZE ? 1u : 0u,
         (uint8_t)length,         0, 0,
@@ -178,35 +202,40 @@ static bool set_buffer(uint pin, const uint8_t *data, uint16_t length) {
     memcpy(payload, data, length);
     append_crc(payload, length);
     send_bytes(pin, payload, (size_t)length + 2);
-    return receive_expected(pin, AM32_ACK, AM32_RESPONSE_TIMEOUT_US);
+    return receive_ack(pin);
 }
 
-static bool program_buffer(uint pin) {
+static am32_reply_t program_buffer(uint pin) {
     uint8_t packet[4] = {AM32_COMMAND_PROGRAM_FLASH, 0, 0, 0};
     append_crc(packet, 2);
     send_bytes(pin, packet, sizeof(packet));
-    return receive_expected(pin, AM32_ACK, AM32_RESPONSE_TIMEOUT_US);
+    return receive_ack(pin);
 }
 
-static bool read_flash(uint pin, uint16_t address, uint8_t *data, uint16_t length) {
-    if (!set_address(pin, address)) {
-        return false;
-    }
-
+// Reads the chunk back after its address is set and compares it with data.
+static am32_reply_t verify_flash(uint pin, const uint8_t *data, uint16_t length) {
     uint8_t command[4] = {AM32_COMMAND_READ_FLASH, (uint8_t)length, 0, 0};
     append_crc(command, 2);
     send_bytes(pin, command, sizeof(command));
 
     uint8_t response[AM32_PROGRAM_CHUNK_SIZE + 3];
-    if (!receive_bytes(pin, response, (size_t)length + 3, AM32_RESPONSE_TIMEOUT_US)) {
-        return false;
+    am32_reply_t reply = receive_bytes(pin, response, (uint16_t)(length + 3));
+    if (reply.result != AM32_REPLY_OK) {
+        return reply;
     }
     uint16_t received_crc = (uint16_t)response[length] | ((uint16_t)response[length + 1] << 8);
-    if (received_crc != crc16(response, length) || response[length + 2] != AM32_ACK) {
-        return false;
+    if (received_crc != crc16(response, length)) {
+        return (am32_reply_t){AM32_REPLY_BAD_CRC, 0, length};
     }
-    memcpy(data, response, length);
-    return true;
+    if (response[length + 2] != AM32_ACK) {
+        return (am32_reply_t){AM32_REPLY_NOT_ACK, response[length + 2], (uint16_t)(length + 2)};
+    }
+    for (uint16_t i = 0; i < length; ++i) {
+        if (response[i] != data[i]) {
+            return (am32_reply_t){AM32_REPLY_MISMATCH, response[i], i};
+        }
+    }
+    return reply;
 }
 
 static bool connect_motor(uint pin, uint8_t *device_info) {
@@ -215,7 +244,7 @@ static bool connect_motor(uint pin, uint8_t *device_info) {
     handshake[9] = 66;
     handshake[16] = 0x7D;
     send_bytes(pin, handshake, sizeof(handshake));
-    return receive_bytes(pin, device_info, AM32_DEVICE_INFO_SIZE, AM32_RESPONSE_TIMEOUT_US);
+    return receive_bytes(pin, device_info, AM32_DEVICE_INFO_SIZE).result == AM32_REPLY_OK;
 }
 
 static bool target_matches(const uint8_t *device_info) {
@@ -237,6 +266,11 @@ static bool wait_for_motor(uint8_t motor, esc_firmware_update_error_t *error) {
     for (uint8_t attempt = 0; attempt < AM32_CONNECT_ATTEMPTS; ++attempt) {
         if (connect_motor(motor_pins[motor], device_info)) {
             if (!target_matches(device_info)) {
+                log_warnf("ESC %u bootloader is not the supported target; device info "
+                          "%02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                          motor + 1u, device_info[0], device_info[1], device_info[2],
+                          device_info[3], device_info[4], device_info[5], device_info[6],
+                          device_info[7], device_info[8]);
                 *error = ESC_FIRMWARE_UPDATE_ERROR_WRONG_TARGET;
                 return false;
             }
@@ -248,22 +282,69 @@ static bool wait_for_motor(uint8_t motor, esc_firmware_update_error_t *error) {
     return false;
 }
 
+// One line per failed attempt, logged after the bit timing has finished.
+static void log_write_failure(uint8_t motor, uint16_t offset, uint8_t attempt, const char *step,
+                              am32_reply_t reply) {
+    unsigned esc = motor + 1u;
+    unsigned number = attempt + 1u;
+    unsigned at = offset;
+    unsigned index = reply.index;
+    switch (reply.result) {
+    case AM32_REPLY_NO_START:
+        log_warnf("ESC %u offset %u attempt %u/%u: %s got no reply (no start bit) at byte %u", esc,
+                  at, number, AM32_PROGRAM_ATTEMPTS, step, index);
+        break;
+    case AM32_REPLY_FRAMING:
+        log_warnf("ESC %u offset %u attempt %u/%u: %s framing error (start/stop bit) at byte %u",
+                  esc, at, number, AM32_PROGRAM_ATTEMPTS, step, index);
+        break;
+    case AM32_REPLY_NOT_ACK:
+        log_warnf("ESC %u offset %u attempt %u/%u: %s replied 0x%02X, not ACK 0x30", esc, at,
+                  number, AM32_PROGRAM_ATTEMPTS, step, reply.byte);
+        break;
+    case AM32_REPLY_BAD_CRC:
+        log_warnf("ESC %u offset %u attempt %u/%u: %s read-back CRC mismatch", esc, at, number,
+                  AM32_PROGRAM_ATTEMPTS, step);
+        break;
+    case AM32_REPLY_MISMATCH:
+        log_warnf("ESC %u offset %u attempt %u/%u: %s read-back differs at byte %u (0x%02X)", esc,
+                  at, number, AM32_PROGRAM_ATTEMPTS, step, index, reply.byte);
+        break;
+    case AM32_REPLY_OK:
+        break;
+    }
+}
+
 static bool program_chunk(uint8_t motor, const uint8_t *data, uint16_t offset, uint16_t length,
                           esc_firmware_update_error_t *error) {
     uint pin = motor_pins[motor];
     uint16_t address = (uint16_t)(0x1000u + offset);
-    uint8_t verify[AM32_PROGRAM_CHUNK_SIZE];
 
     for (uint8_t attempt = 0; attempt < AM32_PROGRAM_ATTEMPTS; ++attempt) {
-        if (!set_address(pin, address) || !set_buffer(pin, data, length) || !program_buffer(pin)) {
-            *error = ESC_FIRMWARE_UPDATE_ERROR_PROGRAM;
-            continue;
+        const char *step = "set_address";
+        am32_reply_t reply = set_address(pin, address);
+        if (reply.result == AM32_REPLY_OK) {
+            step = "set_buffer";
+            reply = set_buffer(pin, data, length);
         }
-        if (!read_flash(pin, address, verify, length) || memcmp(data, verify, length) != 0) {
-            *error = ESC_FIRMWARE_UPDATE_ERROR_VERIFY;
-            continue;
+        if (reply.result == AM32_REPLY_OK) {
+            step = "program";
+            reply = program_buffer(pin);
         }
-        return true;
+        bool verifying = reply.result == AM32_REPLY_OK;
+        if (verifying) {
+            step = "verify set_address";
+            reply = set_address(pin, address);
+        }
+        if (reply.result == AM32_REPLY_OK) {
+            step = "verify";
+            reply = verify_flash(pin, data, length);
+        }
+        if (reply.result == AM32_REPLY_OK) {
+            return true;
+        }
+        *error = verifying ? ESC_FIRMWARE_UPDATE_ERROR_VERIFY : ESC_FIRMWARE_UPDATE_ERROR_PROGRAM;
+        log_write_failure(motor, offset, attempt, step, reply);
     }
     return false;
 }
