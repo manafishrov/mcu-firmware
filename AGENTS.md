@@ -9,7 +9,7 @@ ROV. Single binary supports two runtime-selectable ESC protocols: DShot
 ## Stack
 
 - C11, Pico SDK (fetched by CMake)
-- arm-none-eabi-gcc, CMake, Make, picotool, picocom
+- arm-none-eabi-gcc 13 (`gcc-arm-embedded-13`), CMake, Make, picotool, picocom
 - clang-format, clang-tidy
 - Unity for host-side unit tests
 - Nix flake + direnv for the dev shell
@@ -36,8 +36,9 @@ ROV. Single binary supports two runtime-selectable ESC protocols: DShot
   requires host CMake, not the Pico SDK).
 - `CMakeLists.txt`, `pico_sdk_import.cmake` — build setup
 - `Makefile` — wraps CMake for the common targets
-- `flake.nix` — host toolchain (ARM GCC, Clang, CMake). CMake fetches the
-  SDK pinned in `pico_sdk_import.cmake` in both Nix and CI; no shell SDK override.
+- `flake.nix` — the one toolchain (Arm GCC 13, LLVM 19, CMake) for
+  developers, CI and release builds. CMake fetches the SDK pinned in
+  `pico_sdk_import.cmake`; no shell SDK override.
 - `cmake/control_memory.cmake` — checked SDK linker-fragment overrides for the
   real 16 KiB core0 stack. Preserve upstream TLS/platform sections and core1's
   explicit 8 KiB BSS stack; do not fix SDK upgrades by changing only a path.
@@ -75,10 +76,18 @@ Pre-commit hook runs `clang-format` on staged files. Install once:
 - USB protocol lives in `usb_comm.*`. Changes here must be reflected in
   whatever host (firmware/app) consumes it.
 - Match existing C style; no warnings in `lint-check`.
-- Nix and CI use LLVM 19 as the validated lint/format baseline. CI selects the
-  versioned binaries through Make's `CLANG_FORMAT` / `CLANG_TIDY` overrides.
-  Before upgrading it, assess new diagnostics separately; preserve controller math
-  and vendor bytes rather than folding a broad source cleanup into a lock update.
+- CI (`ci.yml`) and releases (`build.yml`) run every build step inside
+  `nix develop`, so they use exactly the flake's compiler and print
+  `arm-none-eabi-gcc --version`. Don't reintroduce apt toolchains.
+- Arm GCC stays on the explicit `gcc-arm-embedded-13` attribute. The AM32 ESC
+  flasher bit-bangs a 19200-baud UART and is proven on hardware with GCC 13;
+  ESC flashing failed in the field after a release build moved to GCC 14.
+  Change the major only with an ESC flashing test on a real ROV.
+- LLVM 19 is the validated lint/format baseline. The dev shell exports its
+  binaries as Make's `CLANG_FORMAT` / `CLANG_TIDY`, because Darwin's stdenv
+  puts a newer clang first on PATH. Before upgrading it, assess new
+  diagnostics separately; preserve controller math and vendor bytes rather
+  than folding a broad source cleanup into a lock update.
 - In lint commands, keep GCC-internal headers after target libc and Clang headers
   with `-idirafter`; prioritizing GCC's `stdint.h` breaks Clang constant macros.
 - Don't widen the toolchain (extra deps, alternative SDKs) without reason.
@@ -97,8 +106,8 @@ and release notes back to the user before doing anything.**
 - Commit message: `chore(release): vX.Y.Z`.
 - Tag: `git tag vX.Y.Z` then `git push --tags` — pushing the tag triggers
   `.github/workflows/build.yml`, which builds Pico and Pico 2 `.uf2`
-  artifacts and creates a **draft** GitHub release with auto-generated
-  notes. Edit and publish manually.
+  artifacts in the Nix dev shell and creates a **draft** GitHub release with
+  auto-generated notes. Edit and publish manually.
 - Pre-releases use `vX.Y.Z-rc.N` and are auto-marked prerelease.
 - Quality gates above must pass first.
 

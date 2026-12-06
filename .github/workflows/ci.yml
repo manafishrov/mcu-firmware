@@ -18,22 +18,26 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-26.04
-    env:
-      CLANG_FORMAT: clang-format-19
-      CLANG_TIDY: clang-tidy-19
+    # Run every step in the flake's dev shell: CI uses exactly the Arm GCC and
+    # LLVM 19 format/lint tools that release builds and developers use.
+    defaults:
+      run:
+        shell: nix develop --command bash --noprofile --norc -eo pipefail {0}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Run unit tests
-        run: make test
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32
 
-      - name: Install dependencies
+      - name: Show toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-format-19 clang-tidy-19 cmake build-essential gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
+          arm-none-eabi-gcc --version
           "$CLANG_FORMAT" --version
           "$CLANG_TIDY" --version
+
+      - name: Run unit tests
+        run: make test
 
       - name: Run clang-format check
         run: make format-check
