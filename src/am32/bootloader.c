@@ -25,6 +25,18 @@
 #define AM32_PROGRAM_CHUNK_SIZE 256u
 #define AM32_BOOTLOADER_ENTRY_MS 2300u
 #define AM32_RESPONSE_TIMEOUT_US 50000u
+// The AM32 bootloader's sendString() writes a reply back to back: one stop
+// bit, then the next start bit. Read-flash data is read before sending, and
+// DroneCAN builds mask their CAN interrupt meanwhile, so the next start edge
+// is due half a bit after the stop-bit sample. 1 ms (about 19 bit times)
+// leaves wide margin for a slow ESC, while a reply that stops mid-way
+// releases interrupts quickly.
+#define AM32_INTER_BYTE_TIMEOUT_US 1000u
+// While the ESC erases and writes flash, the first reply byte can take up to
+// AM32_RESPONSE_TIMEOUT_US. The flasher polls in masked slices this long and
+// lets pending interrupts run between them; two bit times keep USB and timer
+// latency low without opening the wait more than needed.
+#define AM32_START_POLL_SLICE_US 100u
 #define AM32_CONNECT_ATTEMPTS 30u
 #define AM32_PROGRAM_ATTEMPTS 3u
 #define AM32_DEVICE_INFO_SIZE 9u
@@ -90,8 +102,9 @@ static void __not_in_flash_func(wait_until)(uint32_t deadline) {
     }
 }
 
-static void __no_inline_not_in_flash_func(send_bytes)(uint pin, const uint8_t *data,
-                                                      size_t length) {
+// Returns when the line was released, when it was last known to be idle.
+static uint32_t __no_inline_not_in_flash_func(send_bytes)(uint pin, const uint8_t *data,
+                                                          size_t length) {
     gpio_put(pin, true);
     gpio_set_dir(pin, GPIO_OUT);
 
@@ -115,25 +128,50 @@ static void __no_inline_not_in_flash_func(send_bytes)(uint pin, const uint8_t *d
     // Release the wire before an interrupt can delay it: the ESC may start
     // its reply right after the last stop bit and must not meet a driven line.
     set_receive(pin);
+    uint32_t released = time_us_32();
     restore_interrupts(interrupt_state);
+    return released;
 }
 
-static am32_reply_result_t __no_inline_not_in_flash_func(receive_byte)(uint pin, uint8_t *value,
-                                                                       uint32_t timeout_us) {
+// Waits, with interrupts masked, for the line to fall and estimates when it
+// fell. high_at is the last time the line was seen high; it is updated while
+// polling. The edge lies between the last high and the first low reading, so
+// the midpoint is within half the gap between those readings. Back-to-back
+// polls make that about the 1 us timer resolution. If an interrupt ran between two
+// readings, the edge estimate is off by at most half of that interrupt, which
+// keeps every sample point inside its bit for interrupts up to about one bit
+// time (52 us). Pending interrupts may only run between slices when
+// sliced is set.
+static bool __not_in_flash_func(wait_for_start)(uint pin, uint32_t *interrupt_state,
+                                                uint32_t *high_at, uint32_t timeout_us, bool sliced,
+                                                uint32_t *edge) {
     uint32_t start = time_us_32();
-    while (gpio_get(pin)) {
-        if (time_us_32() - start >= timeout_us) {
-            return AM32_REPLY_NO_START;
+    uint32_t slice_end = start + AM32_START_POLL_SLICE_US;
+    for (;;) {
+        uint32_t now = time_us_32();
+        if (!gpio_get(pin)) {
+            *edge = *high_at + (now - *high_at) / 2u;
+            return true;
+        }
+        *high_at = now;
+        if (now - start >= timeout_us) {
+            return false;
+        }
+        if (sliced && (int32_t)(now - slice_end) >= 0) {
+            restore_interrupts(*interrupt_state);
+            *interrupt_state = save_and_disable_interrupts();
+            slice_end = now + AM32_START_POLL_SLICE_US;
         }
     }
+}
 
-    // Every sample point is a mid-bit offset from the detected start edge.
-    uint32_t edge = time_us_32();
-    uint32_t interrupt_state = save_and_disable_interrupts();
+// Every sample point is a mid-bit offset from the start edge. Returns with
+// *high_at set to the stop-bit sample, the last time the line was seen high.
+static am32_reply_result_t __not_in_flash_func(receive_byte)(uint pin, uint8_t *value,
+                                                             uint32_t edge, uint32_t *high_at) {
     uint32_t sample = edge + AM32_HALF_BIT_TIME_US;
     wait_until(sample);
     if (gpio_get(pin)) {
-        restore_interrupts(interrupt_state);
         return AM32_REPLY_FRAMING;
     }
 
@@ -147,32 +185,58 @@ static am32_reply_result_t __no_inline_not_in_flash_func(receive_byte)(uint pin,
     }
     sample += AM32_BIT_TIME_US;
     wait_until(sample);
-    bool stop_bit = gpio_get(pin);
-    restore_interrupts(interrupt_state);
-    if (!stop_bit) {
+    if (!gpio_get(pin)) {
         return AM32_REPLY_FRAMING;
     }
-
+    *high_at = sample;
     *value = received;
     return AM32_REPLY_OK;
 }
 
-// Between bytes only half a stop bit remains to catch the next start edge,
-// so the loop that calls receive_byte stays in RAM as well.
+// Receives a reply with interrupts masked, so an interrupt cannot move the
+// start edge or the sample points. The first byte may take up to
+// AM32_RESPONSE_TIMEOUT_US while the ESC writes flash, so that wait lets
+// interrupts run between short slices. Once the reply has started, its bytes
+// follow back to back with only half a stop bit between the stop-bit sample
+// and the next start edge, so interrupts stay masked until the reply ends or
+// AM32_INTER_BYTE_TIMEOUT_US passes without a start bit.
+//
+// Interrupts are therefore masked for at most one slice plus the reply, plus
+// AM32_INTER_BYTE_TIMEOUT_US if it stops early: about 0.6 ms for an ACK,
+// 5 ms for device info and 136 ms for a 259-byte read-back, comparable to the
+// 134 ms already spent masked while sending a 258-byte SET_BUFFER payload.
+// Remaining risk: an interrupt that runs exactly as the first start edge
+// arrives, at a slice boundary or between send_bytes and this function, and
+// lasts longer than about one bit time moves the first byte's sample points
+// out of their bits. The reply then fails as framing or wrong data and the
+// command is retried.
 static am32_reply_t __no_inline_not_in_flash_func(receive_bytes)(uint pin, uint8_t *data,
-                                                                 uint16_t length) {
+                                                                 uint16_t length,
+                                                                 uint32_t released) {
+    uint32_t interrupt_state = save_and_disable_interrupts();
+    uint32_t high_at = released;
+    am32_reply_t reply = {AM32_REPLY_OK, 0, 0};
     for (uint16_t i = 0; i < length; ++i) {
-        am32_reply_result_t result = receive_byte(pin, &data[i], AM32_RESPONSE_TIMEOUT_US);
+        bool first = i == 0;
+        uint32_t edge = 0;
+        am32_reply_result_t result = AM32_REPLY_NO_START;
+        if (wait_for_start(pin, &interrupt_state, &high_at,
+                           first ? AM32_RESPONSE_TIMEOUT_US : AM32_INTER_BYTE_TIMEOUT_US, first,
+                           &edge)) {
+            result = receive_byte(pin, &data[i], edge, &high_at);
+        }
         if (result != AM32_REPLY_OK) {
-            return (am32_reply_t){result, 0, i};
+            reply = (am32_reply_t){result, 0, i};
+            break;
         }
     }
-    return (am32_reply_t){AM32_REPLY_OK, 0, 0};
+    restore_interrupts(interrupt_state);
+    return reply;
 }
 
-static am32_reply_t receive_ack(uint pin) {
+static am32_reply_t receive_ack(uint pin, uint32_t released) {
     uint8_t response = 0;
-    am32_reply_t reply = receive_bytes(pin, &response, 1);
+    am32_reply_t reply = receive_bytes(pin, &response, 1, released);
     if (reply.result == AM32_REPLY_OK && response != AM32_ACK) {
         reply = (am32_reply_t){AM32_REPLY_NOT_ACK, response, 0};
     }
@@ -184,8 +248,7 @@ static am32_reply_t set_address(uint pin, uint16_t address) {
         AM32_COMMAND_SET_ADDRESS, 0, (uint8_t)(address >> 8), (uint8_t)address, 0, 0,
     };
     append_crc(packet, 4);
-    send_bytes(pin, packet, sizeof(packet));
-    return receive_ack(pin);
+    return receive_ack(pin, send_bytes(pin, packet, sizeof(packet)));
 }
 
 static am32_reply_t set_buffer(uint pin, const uint8_t *data, uint16_t length) {
@@ -203,25 +266,23 @@ static am32_reply_t set_buffer(uint pin, const uint8_t *data, uint16_t length) {
     uint8_t payload[AM32_PROGRAM_CHUNK_SIZE + 2];
     memcpy(payload, data, length);
     append_crc(payload, length);
-    send_bytes(pin, payload, (size_t)length + 2);
-    return receive_ack(pin);
+    return receive_ack(pin, send_bytes(pin, payload, (size_t)length + 2));
 }
 
 static am32_reply_t program_buffer(uint pin) {
     uint8_t packet[4] = {AM32_COMMAND_PROGRAM_FLASH, 0, 0, 0};
     append_crc(packet, 2);
-    send_bytes(pin, packet, sizeof(packet));
-    return receive_ack(pin);
+    return receive_ack(pin, send_bytes(pin, packet, sizeof(packet)));
 }
 
 // Reads the chunk back after its address is set and compares it with data.
 static am32_reply_t verify_flash(uint pin, const uint8_t *data, uint16_t length) {
     uint8_t command[4] = {AM32_COMMAND_READ_FLASH, (uint8_t)length, 0, 0};
     append_crc(command, 2);
-    send_bytes(pin, command, sizeof(command));
+    uint32_t released = send_bytes(pin, command, sizeof(command));
 
     uint8_t response[AM32_PROGRAM_CHUNK_SIZE + 3];
-    am32_reply_t reply = receive_bytes(pin, response, (uint16_t)(length + 3));
+    am32_reply_t reply = receive_bytes(pin, response, (uint16_t)(length + 3), released);
     if (reply.result != AM32_REPLY_OK) {
         return reply;
     }
@@ -245,8 +306,8 @@ static bool connect_motor(uint pin, uint8_t *device_info) {
     handshake[8] = 13;
     handshake[9] = 66;
     handshake[16] = 0x7D;
-    send_bytes(pin, handshake, sizeof(handshake));
-    return receive_bytes(pin, device_info, AM32_DEVICE_INFO_SIZE).result == AM32_REPLY_OK;
+    uint32_t released = send_bytes(pin, handshake, sizeof(handshake));
+    return receive_bytes(pin, device_info, AM32_DEVICE_INFO_SIZE, released).result == AM32_REPLY_OK;
 }
 
 static bool target_matches(const uint8_t *device_info) {

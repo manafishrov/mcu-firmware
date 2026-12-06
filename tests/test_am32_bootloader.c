@@ -21,6 +21,9 @@
 #define TEST_IMAGE_SIZE 600u
 #define UART_BYTE_US (10u * AM32_BIT_TIME_US)
 #define TURNAROUND_US 20u
+/* The bootloader erases and writes a page before acknowledging PROGRAM_FLASH,
+ * so that reply crosses several of the flasher's masked polling slices. */
+#define PROGRAM_REPLY_US 3000u
 #define MAX_STATUSES 256
 #define MAX_WARNINGS 8
 
@@ -33,6 +36,7 @@ typedef enum {
     FAULT_BAD_STOP_BIT,  /* replies with a low stop bit */
     FAULT_NAK_PROGRAM,   /* answers PROGRAM_FLASH with 0xC2, bad command */
     FAULT_CORRUPT_WRITE, /* flips a bit in byte 5 of every write */
+    FAULT_SHORT_READ,    /* stops a read-back reply after 100 bytes */
 } esc_fault_t;
 
 typedef struct {
@@ -42,6 +46,7 @@ typedef struct {
     bool line_high; /* level the Pico drives while the pin is an output */
     int rx_slot;    /* -1 idle, 0 start bit, 1..8 data bits, 9 stop bit */
     uint64_t frame_start;
+    uint64_t last_stop_end; /* end of the last stop bit the ESC decoded */
     uint8_t rx_value;
     unsigned framing_errors;
     uint8_t packet[AM32_PROGRAM_CHUNK_SIZE + 2];
@@ -49,6 +54,7 @@ typedef struct {
     uint8_t response[AM32_PROGRAM_CHUNK_SIZE + 3];
     size_t response_length;
     uint64_t response_start;
+    bool response_seen_low;
     bool expect_payload;
     uint16_t buffer_length;
     uint8_t buffer[AM32_PROGRAM_CHUNK_SIZE];
@@ -75,6 +81,23 @@ static status_record_t statuses[MAX_STATUSES];
 static size_t status_count;
 static char warnings[MAX_WARNINGS][LOG_MAX_MESSAGE_SIZE + 1];
 static size_t warning_count;
+static uint32_t program_reply_us;
+
+/* Simulated interrupts. One interrupt at a time becomes pending at a time
+ * the test chooses and runs, advancing the clock by its duration, at the
+ * first simulated hardware access or unmask while interrupts are enabled. */
+static bool interrupts_masked;
+static uint64_t irq_pending_at;
+static uint32_t irq_duration_us;
+static bool irq_near_reply_start;
+static int32_t irq_reply_offset_us; /* from the start edge of every reply */
+static bool irq_on_reply_start_edge;
+static unsigned irqs_taken;
+static unsigned irqs_over_reply_start; /* interrupts running as a reply began */
+/* Longest masked stretch since the Pico last drove the line, i.e. spent
+ * listening, so long waits cannot hide behind the masked transmit time. */
+static uint64_t masked_listen_since;
+static uint64_t longest_masked_listen_us;
 
 void log_warnf(const char *format, ...) {
     assert(warning_count < MAX_WARNINGS);
@@ -90,20 +113,62 @@ void esc_firmware_update_send_status(esc_firmware_update_status_t status, uint8_
     statuses[status_count++] = (status_record_t){status, motor, error, value};
 }
 
+static void take_pending_interrupt(void) {
+    if (interrupts_masked || now_us < irq_pending_at) {
+        return;
+    }
+    uint64_t start = now_us;
+    irq_pending_at = UINT64_MAX;
+    now_us += irq_duration_us;
+    irqs_taken++;
+    for (uint pin = 0; pin < PIN_COUNT; ++pin) {
+        const sim_esc_t *esc = &escs[pin];
+        if (esc->response_length > 0 && esc->response_start > start &&
+            esc->response_start <= now_us) {
+            irqs_over_reply_start++;
+        }
+    }
+}
+
+static void raise_interrupt(uint64_t at) {
+    if (irq_duration_us > 0) {
+        irq_pending_at = at;
+    }
+}
+
 uint32_t save_and_disable_interrupts(void) {
-    return 0;
+    take_pending_interrupt();
+    uint32_t state = interrupts_masked ? 1u : 0u;
+    if (!interrupts_masked) {
+        masked_listen_since = now_us;
+    }
+    interrupts_masked = true;
+    return state;
 }
 void restore_interrupts(uint32_t state) {
-    (void)state;
+    if (interrupts_masked && state == 0) {
+        uint64_t listened = now_us - masked_listen_since;
+        if (listened > longest_masked_listen_us) {
+            longest_masked_listen_us = listened;
+        }
+    }
+    interrupts_masked = state != 0;
+    take_pending_interrupt();
+}
+static void driving_line(void) {
+    masked_listen_since = now_us;
 }
 /* Every clock read advances time so the flasher's polling loops terminate. */
 uint32_t time_us_32(void) {
+    take_pending_interrupt();
     return (uint32_t)now_us++;
 }
 void busy_wait_us_32(uint32_t delay_us) {
+    take_pending_interrupt();
     now_us += delay_us;
 }
 void sleep_ms(uint32_t ms) {
+    take_pending_interrupt();
     now_us += (uint64_t)ms * 1000u;
 }
 void gpio_pull_up(uint pin) {
@@ -113,11 +178,21 @@ void gpio_disable_pulls(uint pin) {
     (void)pin;
 }
 
-static void respond(sim_esc_t *esc, const uint8_t *data, size_t length) {
+/* The ESC answers on its own clock: a fixed time after the last stop bit it
+ * received, however late the Pico releases the line. */
+static void respond_after(sim_esc_t *esc, const uint8_t *data, size_t length, uint32_t delay_us) {
     memcpy(esc->response, data, length);
     esc->response_length = length;
-    esc->response_start = now_us + TURNAROUND_US;
+    esc->response_start = esc->last_stop_end + delay_us;
+    esc->response_seen_low = false;
     esc->response_bad_stop = false;
+    if (irq_near_reply_start) {
+        raise_interrupt((uint64_t)((int64_t)esc->response_start + irq_reply_offset_us));
+    }
+}
+
+static void respond(sim_esc_t *esc, const uint8_t *data, size_t length) {
+    respond_after(esc, data, length, TURNAROUND_US);
 }
 
 static void respond_ack(sim_esc_t *esc) {
@@ -184,7 +259,8 @@ static void process_packet(sim_esc_t *esc) {
             esc->flash[offset + 5] ^= 0x01u;
         }
         esc->writes++;
-        respond_ack(esc);
+        const uint8_t ack = AM32_ACK;
+        respond_after(esc, &ack, 1, program_reply_us);
         break;
     }
     case AM32_COMMAND_READ_FLASH: {
@@ -194,7 +270,7 @@ static void process_packet(sim_esc_t *esc) {
         memcpy(response, &esc->flash[offset], length);
         append_crc(response, length);
         response[length + 2] = AM32_ACK;
-        respond(esc, response, length + 3);
+        respond(esc, response, esc->fault == FAULT_SHORT_READ ? 100 : length + 3);
         break;
     }
     case AM32_COMMAND_RUN:
@@ -226,6 +302,7 @@ static void sample_until(sim_esc_t *esc, uint64_t until) {
             if (esc->line_high) {
                 assert(esc->packet_length < sizeof(esc->packet));
                 esc->packet[esc->packet_length++] = esc->rx_value;
+                esc->last_stop_end = esc->frame_start + 10u * AM32_BIT_TIME_US;
             } else {
                 esc->framing_errors++;
             }
@@ -249,6 +326,8 @@ static void process_command(sim_esc_t *esc) {
 }
 
 void gpio_set_dir(uint pin, bool out) {
+    take_pending_interrupt();
+    driving_line();
     sim_esc_t *esc = &escs[pin];
     if (out) {
         esc->response_length = 0;
@@ -267,6 +346,8 @@ void gpio_set_dir(uint pin, bool out) {
 /* Decode the Pico's bit-banged frames by time: start bit, eight LSB-first
  * data bits, stop bit, each sampled at its mid-point. */
 void gpio_put(uint pin, bool value) {
+    take_pending_interrupt();
+    driving_line();
     sim_esc_t *esc = &escs[pin];
     sample_until(esc, now_us);
     if (pin_output[pin] && esc->rx_slot == -1 && esc->line_high && !value) {
@@ -278,10 +359,7 @@ void gpio_put(uint pin, bool value) {
     now_us += io_cost_us;
 }
 
-bool gpio_get(uint pin) {
-    const sim_esc_t *esc = &escs[pin];
-    uint64_t at = now_us;
-    now_us += io_cost_us;
+static bool line_level(const sim_esc_t *esc, uint pin, uint64_t at) {
     if (pin_output[pin] || esc->response_length == 0 || at < esc->response_start) {
         return true;
     }
@@ -300,6 +378,23 @@ bool gpio_get(uint pin) {
     return ((esc->response[byte] >> (slot - 1)) & 1u) != 0;
 }
 
+bool gpio_get(uint pin) {
+    take_pending_interrupt();
+    sim_esc_t *esc = &escs[pin];
+    uint64_t at = now_us;
+    now_us += io_cost_us;
+    bool level = line_level(esc, pin, at);
+    if (!level && !esc->response_seen_low) {
+        /* An interrupt arriving just as the Pico sees the start edge. */
+        esc->response_seen_low = true;
+        if (irq_on_reply_start_edge) {
+            raise_interrupt(at);
+            take_pending_interrupt();
+        }
+    }
+    return level;
+}
+
 static uint8_t image[TEST_IMAGE_SIZE];
 
 static void reset_bench(const esc_kind_t kinds[NUM_MOTORS]) {
@@ -309,6 +404,17 @@ static void reset_bench(const esc_kind_t kinds[NUM_MOTORS]) {
     warning_count = 0;
     now_us = 0;
     io_cost_us = 0;
+    program_reply_us = PROGRAM_REPLY_US;
+    interrupts_masked = false;
+    irq_pending_at = UINT64_MAX;
+    irq_duration_us = 0;
+    irq_near_reply_start = false;
+    irq_reply_offset_us = 0;
+    irq_on_reply_start_edge = false;
+    irqs_taken = 0;
+    irqs_over_reply_start = 0;
+    masked_listen_since = 0;
+    longest_masked_listen_us = 0;
     for (uint pin = 0; pin < PIN_COUNT; ++pin) {
         escs[pin].rx_slot = -1;
         escs[pin].line_high = true;
@@ -388,6 +494,8 @@ static void test_fails_without_writing_when_no_esc_answers(void) {
     for (uint8_t motor = 0; motor < NUM_MOTORS; ++motor) {
         assert(count_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_SKIPPED, motor) == 1);
     }
+    /* Waiting 50 ms for a reply holds interrupts off one slice at a time. */
+    assert(longest_masked_listen_us <= AM32_START_POLL_SLICE_US + 5u);
 }
 
 static void test_wrong_target_stops_the_bank_before_any_write(void) {
@@ -462,6 +570,54 @@ static void test_bit_timing_survives_timer_wrap(void) {
     assert_full_bank_flashes();
 }
 
+/* A reply's bytes follow each other back to back, so the next start edge
+ * comes half a stop bit after the Pico samples the stop bit. An interrupt
+ * there that outlasts the half bit would make the Pico see the edge late and
+ * sample every bit of the next byte in the wrong slot. */
+static void test_interrupt_between_reply_bytes_waits_for_the_reply(void) {
+    esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT,
+                                    ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT};
+    reset_bench(kinds);
+    irq_duration_us = 35;
+    irq_near_reply_start = true;
+    irq_reply_offset_us = (int32_t)UART_BYTE_US - 2;
+    assert_full_bank_flashes();
+    assert(warning_count == 0 && irqs_taken > 0);
+}
+
+/* An interrupt taken after the Pico sees the start bit, but before it times
+ * the edge and masks interrupts, would shift every sample point of the byte. */
+static void test_interrupt_at_the_start_edge_waits_for_the_reply(void) {
+    esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT,
+                                    ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT};
+    reset_bench(kinds);
+    irq_duration_us = 35;
+    irq_on_reply_start_edge = true;
+    assert_full_bank_flashes();
+    assert(warning_count == 0 && irqs_taken > 0);
+}
+
+/* While the ESC writes flash, the Pico briefly enables interrupts between
+ * masked polling slices. A reply that starts while an interrupt runs there
+ * is placed in the middle of that opening, close enough for every sample
+ * point. The sweep moves the reply across a whole slice. */
+static void test_reply_starting_during_an_interrupt_between_slices(void) {
+    unsigned hidden_edges = 0;
+    for (uint32_t delay = 0; delay <= AM32_START_POLL_SLICE_US + 10u; ++delay) {
+        esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT,
+                                        ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT};
+        reset_bench(kinds);
+        program_reply_us = PROGRAM_REPLY_US + delay;
+        irq_duration_us = 28;
+        irq_near_reply_start = true;
+        irq_reply_offset_us = -20;
+        assert_full_bank_flashes();
+        assert(warning_count == 0);
+        hidden_edges += irqs_over_reply_start;
+    }
+    assert(hidden_edges > 0);
+}
+
 typedef struct {
     esc_fault_t fault;
     esc_firmware_update_error_t error;
@@ -480,6 +636,8 @@ static void test_failed_writes_log_the_step_and_reply(void) {
          "program replied 0xC2, not ACK 0x30"},
         {FAULT_CORRUPT_WRITE, ESC_FIRMWARE_UPDATE_ERROR_VERIFY,
          "verify read-back differs at byte 5 (0x27)"},
+        {FAULT_SHORT_READ, ESC_FIRMWARE_UPDATE_ERROR_VERIFY,
+         "verify got no reply (no start bit) at byte 100"},
     };
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
         esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT,
@@ -503,6 +661,25 @@ static void test_failed_writes_log_the_step_and_reply(void) {
     }
 }
 
+/* A reply that stops mid-way releases interrupts after the short inter-byte
+ * timeout, not after the 50 ms wait for a first byte. */
+static void test_reply_that_stops_early_releases_interrupts_quickly(void) {
+    esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_ABSENT, ESC_ABSENT, ESC_ABSENT,
+                                    ESC_ABSENT,  ESC_ABSENT, ESC_ABSENT, ESC_ABSENT};
+    reset_bench(kinds);
+    escs[motor_pins[0]].fault = FAULT_SHORT_READ;
+    esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
+    uint8_t failed_motor = UINT8_MAX;
+    bool modified = false;
+
+    assert(!flash(&error, &failed_motor, &modified));
+    assert(error == ESC_FIRMWARE_UPDATE_ERROR_VERIFY && failed_motor == 0);
+    uint64_t short_reply_us = 100u * UART_BYTE_US;
+    assert(longest_masked_listen_us >= short_reply_us);
+    assert(longest_masked_listen_us <=
+           short_reply_us + AM32_INTER_BYTE_TIMEOUT_US + AM32_START_POLL_SLICE_US);
+}
+
 int main(void) {
     for (size_t i = 0; i < TEST_IMAGE_SIZE; ++i) {
         image[i] = (uint8_t)(i * 7u + 3u);
@@ -513,7 +690,11 @@ int main(void) {
     test_full_bank_flashes_every_esc_without_skips();
     test_bit_timing_does_not_accumulate_per_bit_overhead();
     test_bit_timing_survives_timer_wrap();
+    test_interrupt_between_reply_bytes_waits_for_the_reply();
+    test_interrupt_at_the_start_edge_waits_for_the_reply();
+    test_reply_starting_during_an_interrupt_between_slices();
     test_failed_writes_log_the_step_and_reply();
+    test_reply_that_stops_early_releases_interrupts_quickly();
     puts("AM32 bootloader tests passed");
     return 0;
 }
