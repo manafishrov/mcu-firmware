@@ -26,8 +26,11 @@ typedef enum { ESC_ABSENT, ESC_PRESENT, ESC_WRONG_TARGET } esc_kind_t;
 
 typedef struct {
     esc_kind_t kind;
-    int rx_bit; /* -1 idle, 0..7 data bits, 8 stop bit */
+    bool line_high; /* level the Pico drives while the pin is an output */
+    int rx_slot;    /* -1 idle, 0 start bit, 1..8 data bits, 9 stop bit */
+    uint64_t frame_start;
     uint8_t rx_value;
+    unsigned framing_errors;
     uint8_t packet[AM32_PROGRAM_CHUNK_SIZE + 2];
     size_t packet_length;
     uint8_t response[AM32_PROGRAM_CHUNK_SIZE + 3];
@@ -50,6 +53,9 @@ typedef struct {
 } status_record_t;
 
 static uint64_t now_us;
+/* Simulated cost of each GPIO access, to expose timing that accumulates
+ * per-bit overhead instead of following absolute deadlines. */
+static uint32_t io_cost_us;
 static bool pin_output[PIN_COUNT];
 static sim_esc_t escs[PIN_COUNT];
 static status_record_t statuses[MAX_STATUSES];
@@ -103,8 +109,10 @@ static bool packet_crc_ok(const sim_esc_t *esc) {
 
 static void process_packet(sim_esc_t *esc) {
     const uint8_t *packet = esc->packet;
-    if (esc->packet_length == 17) {
-        assert(packet[8] == 13 && packet[9] == 66 && packet[16] == 0x7D);
+    if (esc->framing_errors > 0 || esc->packet_length < 4) {
+        return;
+    }
+    if (esc->packet_length == 17 && packet[8] == 13 && packet[9] == 66 && packet[16] == 0x7D) {
         uint8_t info[AM32_DEVICE_INFO_SIZE] = {
             '4', '7', '1', AM32_EXPECTED_PIN_CODE, AM32_EXPECTED_FLASH_SIZE, 0, 0, 1, AM32_ACK,
         };
@@ -114,7 +122,12 @@ static void process_packet(sim_esc_t *esc) {
         respond(esc, info, sizeof(info));
         return;
     }
-    assert(esc->packet_length >= 4 && packet_crc_ok(esc));
+    if (!packet_crc_ok(esc)) {
+        const uint8_t bad_crc = 0xC1u;
+        esc->expect_payload = false;
+        respond(esc, &bad_crc, 1);
+        return;
+    }
     if (esc->expect_payload) {
         assert(esc->packet_length == (size_t)esc->buffer_length + 2);
         memcpy(esc->buffer, packet, esc->buffer_length);
@@ -157,6 +170,37 @@ static void process_packet(sim_esc_t *esc) {
     }
 }
 
+/* Sample the Pico's output like a UART receiver: mid-bit points timed from
+ * the start edge, each seeing the level held just before `until`. */
+static void sample_until(sim_esc_t *esc, uint64_t until) {
+    while (esc->rx_slot >= 0) {
+        uint64_t at =
+            esc->frame_start + AM32_HALF_BIT_TIME_US + (uint64_t)esc->rx_slot * AM32_BIT_TIME_US;
+        if (at >= until) {
+            return;
+        }
+        if (esc->rx_slot == 0) {
+            if (esc->line_high) {
+                esc->framing_errors++;
+                esc->rx_slot = -1;
+                return;
+            }
+        } else if (esc->rx_slot <= 8) {
+            esc->rx_value |= (uint8_t)((esc->line_high ? 1u : 0u) << (esc->rx_slot - 1));
+        } else {
+            if (esc->line_high) {
+                assert(esc->packet_length < sizeof(esc->packet));
+                esc->packet[esc->packet_length++] = esc->rx_value;
+            } else {
+                esc->framing_errors++;
+            }
+            esc->rx_slot = -1;
+            return;
+        }
+        esc->rx_slot++;
+    }
+}
+
 void gpio_init(uint pin) {
     pin_output[pin] = false;
 }
@@ -165,45 +209,40 @@ void gpio_set_dir(uint pin, bool out) {
     sim_esc_t *esc = &escs[pin];
     if (out) {
         esc->response_length = 0;
-    } else if (pin_output[pin] && esc->packet_length > 0) {
-        assert(esc->rx_bit == -1);
-        if (esc->kind != ESC_ABSENT) {
+    } else if (pin_output[pin]) {
+        sample_until(esc, now_us);
+        assert(esc->rx_slot == -1);
+        if (esc->kind != ESC_ABSENT && (esc->packet_length > 0 || esc->framing_errors > 0)) {
             process_packet(esc);
         }
         esc->packet_length = 0;
+        esc->framing_errors = 0;
     }
     pin_output[pin] = out;
 }
 
-/* Decode the Pico's bit-banged frames: start bit, eight LSB-first data
- * bits, stop bit. Idle-high writes outside a frame are ignored. */
+/* Decode the Pico's bit-banged frames by time: start bit, eight LSB-first
+ * data bits, stop bit, each sampled at its mid-point. */
 void gpio_put(uint pin, bool value) {
     sim_esc_t *esc = &escs[pin];
-    if (!pin_output[pin]) {
-        return;
+    sample_until(esc, now_us);
+    if (pin_output[pin] && esc->rx_slot == -1 && esc->line_high && !value) {
+        esc->rx_slot = 0;
+        esc->rx_value = 0;
+        esc->frame_start = now_us;
     }
-    if (esc->rx_bit == -1) {
-        if (!value) {
-            esc->rx_bit = 0;
-            esc->rx_value = 0;
-        }
-    } else if (esc->rx_bit < 8) {
-        esc->rx_value |= (uint8_t)((value ? 1u : 0u) << esc->rx_bit);
-        esc->rx_bit++;
-    } else {
-        assert(value); /* stop bit */
-        assert(esc->packet_length < sizeof(esc->packet));
-        esc->packet[esc->packet_length++] = esc->rx_value;
-        esc->rx_bit = -1;
-    }
+    esc->line_high = value;
+    now_us += io_cost_us;
 }
 
 bool gpio_get(uint pin) {
     const sim_esc_t *esc = &escs[pin];
-    if (pin_output[pin] || esc->response_length == 0 || now_us < esc->response_start) {
+    uint64_t at = now_us;
+    now_us += io_cost_us;
+    if (pin_output[pin] || esc->response_length == 0 || at < esc->response_start) {
         return true;
     }
-    uint64_t elapsed = now_us - esc->response_start;
+    uint64_t elapsed = at - esc->response_start;
     size_t byte = (size_t)(elapsed / UART_BYTE_US);
     if (byte >= esc->response_length) {
         return true;
@@ -225,8 +264,10 @@ static void reset_bench(const esc_kind_t kinds[NUM_MOTORS]) {
     memset(pin_output, 0, sizeof(pin_output));
     status_count = 0;
     now_us = 0;
+    io_cost_us = 0;
     for (uint pin = 0; pin < PIN_COUNT; ++pin) {
-        escs[pin].rx_bit = -1;
+        escs[pin].rx_slot = -1;
+        escs[pin].line_high = true;
         memset(escs[pin].flash, 0xFF, sizeof(escs[pin].flash));
     }
     for (uint8_t motor = 0; motor < NUM_MOTORS; ++motor) {
@@ -338,6 +379,40 @@ static void test_full_bank_flashes_every_esc_without_skips(void) {
     }
 }
 
+static void assert_full_bank_flashes(void) {
+    esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_VERIFY;
+    uint8_t failed_motor = 0;
+    bool modified = false;
+
+    assert(flash(&error, &failed_motor, &modified));
+    assert(error == ESC_FIRMWARE_UPDATE_ERROR_NONE && failed_motor == UINT8_MAX);
+    for (uint8_t motor = 0; motor < NUM_MOTORS; ++motor) {
+        assert(memcmp(escs[motor_pins[motor]].flash, image, TEST_IMAGE_SIZE) == 0);
+        assert(escs[motor_pins[motor]].writes == (TEST_IMAGE_SIZE + 255u) / 256u);
+    }
+}
+
+/* A few microseconds of overhead per GPIO access is a tenth of a bit, but
+ * chained relative waits accumulate it into a whole-bit error by the stop
+ * bit (the previous implementation fails here from 3 us per access).
+ * Absolute per-byte deadlines keep every bit in its slot, both ways. */
+static void test_bit_timing_does_not_accumulate_per_bit_overhead(void) {
+    esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT,
+                                    ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT};
+    reset_bench(kinds);
+    io_cost_us = 5;
+    assert_full_bank_flashes();
+}
+
+static void test_bit_timing_survives_timer_wrap(void) {
+    esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT,
+                                    ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT};
+    reset_bench(kinds);
+    /* The 32-bit microsecond timer wraps during the first handshake. */
+    now_us = UINT32_MAX - (uint64_t)AM32_BOOTLOADER_ENTRY_MS * 1000u - 100u;
+    assert_full_bank_flashes();
+}
+
 int main(void) {
     for (size_t i = 0; i < TEST_IMAGE_SIZE; ++i) {
         image[i] = (uint8_t)(i * 7u + 3u);
@@ -346,6 +421,8 @@ int main(void) {
     test_fails_without_writing_when_no_esc_answers();
     test_wrong_target_stops_the_bank_before_any_write();
     test_full_bank_flashes_every_esc_without_skips();
+    test_bit_timing_does_not_accumulate_per_bit_overhead();
+    test_bit_timing_survives_timer_wrap();
     puts("AM32 bootloader tests passed");
     return 0;
 }

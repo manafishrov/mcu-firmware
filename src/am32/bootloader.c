@@ -5,6 +5,7 @@
 #include <hardware/sync.h>
 #include <hardware/timer.h>
 #include <pico/platform.h>
+#include <pico/platform/sections.h>
 #include <pico/time.h>
 #include <pico/types.h>
 #include <stdbool.h>
@@ -62,28 +63,44 @@ static void set_receive(uint pin) {
     gpio_pull_up(pin);
 }
 
-static void send_bytes(uint pin, const uint8_t *data, size_t length) {
+// Bit timing runs from RAM against absolute deadlines. Each edge and sample
+// point is placed relative to one reference timestamp, so loop overhead and
+// flash (XIP) stalls cannot accumulate from bit to bit. Chained relative waits
+// made the 19200-baud frame length depend on compiler output and code layout.
+// Functions called from flash are no-inline so they cannot be copied there.
+static void __not_in_flash_func(wait_until)(uint32_t deadline) {
+    while ((int32_t)(time_us_32() - deadline) < 0) {
+    }
+}
+
+static void __no_inline_not_in_flash_func(send_bytes)(uint pin, const uint8_t *data,
+                                                      size_t length) {
     gpio_put(pin, true);
     gpio_set_dir(pin, GPIO_OUT);
 
     uint32_t interrupt_state = save_and_disable_interrupts();
+    uint32_t edge = time_us_32();
     for (size_t i = 0; i < length; ++i) {
         uint8_t value = data[i];
         gpio_put(pin, false);
-        busy_wait_us_32(AM32_BIT_TIME_US);
+        edge += AM32_BIT_TIME_US;
+        wait_until(edge);
         for (uint8_t bit = 0; bit < 8; ++bit) {
             gpio_put(pin, (value & 1u) != 0);
             value >>= 1;
-            busy_wait_us_32(AM32_BIT_TIME_US);
+            edge += AM32_BIT_TIME_US;
+            wait_until(edge);
         }
         gpio_put(pin, true);
-        busy_wait_us_32(AM32_BIT_TIME_US);
+        edge += AM32_BIT_TIME_US;
+        wait_until(edge);
     }
     restore_interrupts(interrupt_state);
     set_receive(pin);
 }
 
-static bool receive_byte(uint pin, uint8_t *value, uint32_t timeout_us) {
+static bool __no_inline_not_in_flash_func(receive_byte)(uint pin, uint8_t *value,
+                                                        uint32_t timeout_us) {
     uint32_t start = time_us_32();
     while (gpio_get(pin)) {
         if (time_us_32() - start >= timeout_us) {
@@ -91,8 +108,11 @@ static bool receive_byte(uint pin, uint8_t *value, uint32_t timeout_us) {
         }
     }
 
+    // Every sample point is a mid-bit offset from the detected start edge.
+    uint32_t edge = time_us_32();
     uint32_t interrupt_state = save_and_disable_interrupts();
-    busy_wait_us_32(AM32_HALF_BIT_TIME_US);
+    uint32_t sample = edge + AM32_HALF_BIT_TIME_US;
+    wait_until(sample);
     if (gpio_get(pin)) {
         restore_interrupts(interrupt_state);
         return false;
@@ -100,12 +120,14 @@ static bool receive_byte(uint pin, uint8_t *value, uint32_t timeout_us) {
 
     uint8_t received = 0;
     for (uint8_t bit = 0; bit < 8; ++bit) {
-        busy_wait_us_32(AM32_BIT_TIME_US);
+        sample += AM32_BIT_TIME_US;
+        wait_until(sample);
         if (gpio_get(pin)) {
             received |= (uint8_t)(1u << bit);
         }
     }
-    busy_wait_us_32(AM32_BIT_TIME_US);
+    sample += AM32_BIT_TIME_US;
+    wait_until(sample);
     bool stop_bit = gpio_get(pin);
     restore_interrupts(interrupt_state);
     if (!stop_bit) {
