@@ -756,6 +756,9 @@ static bool control_request_protocol(uint16_t protocol, uint16_t speed) {
         current_config.protocol == config.protocol &&
         current_config.dshot_speed == config.dshot_speed) {
         hold_neutral_before_switch();
+        // A restarted Pi has no ESC version cache even when the Pico kept
+        // its configuration. Match the discovery done by a fresh DShot init.
+        request_esc_firmware_versions_if_idle();
         return true;
     }
     begin_runtime_config_apply(config, 0);
