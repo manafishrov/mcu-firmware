@@ -8,6 +8,7 @@
 #include "usb_tx.h"
 #include <hardware/gpio.h>
 #include <hardware/pwm.h>
+#include <hardware/structs/watchdog.h>
 #include <hardware/timer.h>
 #include <hardware/watchdog.h>
 #include <math.h>
@@ -96,6 +97,7 @@ static volatile uint32_t accepted_floor;
 static volatile uint32_t commit_authorized_sequence;
 static volatile uint32_t sensor_retry_requested, sensor_retry_inhibited, output_permitted;
 static struct repeating_timer safety_timer;
+static uint32_t watchdog_run_marker;
 /* The SDK restores this top verbatim before entering C (AAPCS requires 8 bytes). */
 _Alignas(8) static uint32_t core1_stack[2048];
 static uint32_t active_session, last_sequence, last_request_crc;
@@ -446,7 +448,11 @@ static uint32_t core1_wait_tick(core1_context_t *ctx) {
         ctx->next_tick += skipped * PERIOD_US;
     }
     store_shared(&core1_heartbeat, now);
-    if (age_us(now, load_shared(&core0_heartbeat)) < 100000u || load_shared(&maintenance)) {
+    /* On RP2040 the ROM changes scratch[4] and arms a 10 ms watchdog
+       reboot for BOOTSEL on core0. During recovery core1 would otherwise
+       keep reloading the watchdog indefinitely, stranding USB until unplugged. */
+    if (watchdog_hw->scratch[4] == watchdog_run_marker &&
+        (age_us(now, load_shared(&core0_heartbeat)) < 100000u || load_shared(&maintenance))) {
         watchdog_update();
     }
     return now;
@@ -1326,6 +1332,7 @@ void control_runtime_init(const control_runtime_hooks_t *hooks) {
     latest.output.desired_q[3] = 1.0f;
     core0_heartbeat = core1_heartbeat = now_us();
     watchdog_enable(1000, true);
+    watchdog_run_marker = watchdog_hw->scratch[4];
     multicore_launch_core1_with_stack(core1_main, core1_stack, sizeof(core1_stack));
     if (!add_repeating_timer_us(-1000, safety_interrupt, NULL, &safety_timer)) {
         log_error("Cannot allocate motor safety timer; refusing output");
