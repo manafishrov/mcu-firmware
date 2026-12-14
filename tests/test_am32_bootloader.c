@@ -93,6 +93,7 @@ static size_t status_count;
 static char warnings[MAX_WARNINGS][LOG_MAX_MESSAGE_SIZE + 1];
 static size_t warning_count;
 static uint32_t program_reply_us;
+static uint32_t payload_reply_us;
 
 /* Simulated interrupts. One interrupt at a time becomes pending at a time
  * the test chooses and runs, advancing the clock by its duration, at the
@@ -247,7 +248,11 @@ static void process_packet(sim_esc_t *esc) {
         assert(esc->packet_length == (size_t)esc->buffer_length + 2);
         memcpy(esc->buffer, packet, esc->buffer_length);
         esc->expect_payload = false;
-        respond_ack(esc);
+        const uint8_t ack = AM32_ACK;
+        respond_after(esc, &ack, 1, payload_reply_us);
+        if (payload_reply_us != TURNAROUND_US) {
+            raise_interrupt(now_us);
+        }
         return;
     }
     switch (packet[0]) {
@@ -446,6 +451,7 @@ static void reset_bench(const esc_kind_t kinds[NUM_MOTORS]) {
     now_us = 0;
     io_cost_us = 0;
     program_reply_us = PROGRAM_REPLY_US;
+    payload_reply_us = TURNAROUND_US;
     interrupts_masked = false;
     irq_pending_at = UINT64_MAX;
     irq_duration_us = 0;
@@ -601,6 +607,21 @@ static void test_bit_timing_does_not_accumulate_per_bit_overhead(void) {
     reset_bench(kinds);
     io_cost_us = 5;
     assert_full_bank_flashes();
+}
+
+/* The bench ESCs start their ACK 275-423 us after the payload. Timer
+ * callbacks pending after a 134 ms transmit must not hide that edge. */
+static void test_pending_interrupt_waits_for_payload_ack(void) {
+    const uint32_t delays[] = {275, 420};
+    for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
+        esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT,
+                                        ESC_PRESENT, ESC_PRESENT, ESC_PRESENT, ESC_PRESENT};
+        reset_bench(kinds);
+        payload_reply_us = delays[i];
+        irq_duration_us = 480;
+        assert_full_bank_flashes();
+        assert(irqs_taken > 0 && irqs_over_reply_start == 0 && warning_count == 0);
+    }
 }
 
 static void test_bit_timing_survives_timer_wrap(void) {
@@ -783,6 +804,7 @@ int main(void) {
     test_wrong_target_stops_the_bank_before_any_write();
     test_full_bank_flashes_every_esc_without_skips();
     test_bit_timing_does_not_accumulate_per_bit_overhead();
+    test_pending_interrupt_waits_for_payload_ack();
     test_bit_timing_survives_timer_wrap();
     test_interrupt_between_reply_bytes_waits_for_the_reply();
     test_interrupt_at_the_start_edge_waits_for_the_reply();
