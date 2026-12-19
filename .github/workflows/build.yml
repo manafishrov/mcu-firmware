@@ -49,7 +49,7 @@ jobs:
           fi
 
       - name: Install Nix
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32
 
       - name: Show toolchain
         run: arm-none-eabi-gcc --version
@@ -84,7 +84,7 @@ jobs:
           cp build/pico2/firmware.uf2 pico2-${{ github.ref_name }}.uf2
 
       - name: Create Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
