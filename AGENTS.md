@@ -73,6 +73,9 @@ Pre-commit hook runs `clang-format` on staged files. Install once:
 
 - Keep DShot and PWM behind the runtime selector in `runtime_config.*`. Don't
   fork the codebase per protocol.
+- The ESC flasher in `src/am32/` never writes to an ESC whose board name differs
+  from the image's, and locks each ESC while it is flashed. Keep both: the wrong
+  image can destroy an ESC, and the lock is what makes a power cut recoverable.
 - USB protocol lives in `usb_comm.*`. Changes here must be reflected in
   whatever host (firmware/app) consumes it.
 - Match existing C style; no warnings in `lint-check`.

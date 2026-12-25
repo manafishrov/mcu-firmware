@@ -109,6 +109,13 @@ class ControlRuntimeTests(unittest.TestCase):
             r"control_runtime_extended_active\(\)\s*\|\|\s*"
             r"control_runtime_maintenance_latched\(\)",
         )
+        # A restarted Pi asks for capabilities first and must hear about recovery.
+        self.assertRegex(
+            config,
+            r"control_runtime_capabilities\(request\.request_id\);\s*"
+            r"if \(esc_firmware_recovery_mode\) \{[^}]*"
+            r"ESC_FIRMWARE_UPDATE_STATUS_RECOVERY_REQUIRED",
+        )
         self.assertRegex(source, r"control_runtime_receive_at\(control_buf,")
 
 

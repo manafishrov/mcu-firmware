@@ -18,7 +18,16 @@
 #include "am32/bootloader.c"
 
 #define PIN_COUNT 30
-#define TEST_IMAGE_SIZE 600u
+#define TEST_IMAGE_SIZE 2048u
+#define FLASH_PAGE_SIZE 1024u
+#define FLASH_SIZE (TEST_IMAGE_SIZE + FLASH_PAGE_SIZE) /* application, then settings */
+#define FLASH_WORD 4u
+/* A power cut can fall in any word that decides what the ESC does next, and in
+ * every sixteenth word of the rest of the application. */
+#define COARSE_STEP 64u
+#define BOOTLOADER_VERSION 20u
+#define NEVER_CUT UINT32_MAX
+#define NAME_OFFSET (TEST_IMAGE_SIZE - AM32_BOARD_NAME_SIZE)
 #define UART_BYTE_US (10u * AM32_BIT_TIME_US)
 #define TURNAROUND_US 20u
 /* The bootloader erases and writes a page before acknowledging PROGRAM_FLASH,
@@ -32,7 +41,7 @@
 
 typedef enum { ESC_ABSENT, ESC_PRESENT, ESC_WRONG_TARGET } esc_kind_t;
 
-/* Misbehaviour after a successful handshake, to exercise failure reports. */
+/* Misbehaviour once the ESC is locked, to exercise failure reports. */
 typedef enum {
     FAULT_NONE,
     FAULT_SILENT,            /* never replies again */
@@ -49,6 +58,13 @@ typedef enum {
 typedef struct {
     esc_kind_t kind;
     esc_fault_t fault;
+    bool fault_from_start; /* also misbehave before the ESC is locked */
+    bool lock_verified;
+    bool refuse_reads;          /* answers every flash read with a bad CRC */
+    bool dead;                  /* lost power */
+    uint32_t steps_to_cut;      /* flash steps left until it loses power */
+    unsigned lose_ack_of_write; /* counted from 1; 0 for none */
+    unsigned damage_payloads;   /* payloads still to arrive with a flipped bit */
     bool response_bad_stop;
     int response_bad_stop_byte; /* -1, or the one byte with a low stop bit */
     uint32_t response_gap_us;   /* idle time between reply bytes */
@@ -70,7 +86,7 @@ typedef struct {
     uint16_t buffer_length;
     uint8_t buffer[AM32_PROGRAM_CHUNK_SIZE];
     uint16_t address;
-    uint8_t flash[TEST_IMAGE_SIZE];
+    uint8_t flash[FLASH_SIZE];
     unsigned writes;
     bool running;
 } sim_esc_t;
@@ -90,6 +106,8 @@ static bool pin_output[PIN_COUNT];
 static sim_esc_t escs[PIN_COUNT];
 static status_record_t statuses[MAX_STATUSES];
 static size_t status_count;
+static bool skip_empty_slots;           /* passes the wait for absent ESCs quickly */
+static bool replace_when_first_is_done; /* swaps the last ESC for another board */
 static char warnings[MAX_WARNINGS][LOG_MAX_MESSAGE_SIZE + 1];
 static size_t warning_count;
 static uint32_t program_reply_us;
@@ -119,10 +137,21 @@ void log_warnf(const char *format, ...) {
     va_end(args);
 }
 
+/* Gives an ESC a board name, padded with zeros like a real image. */
+static void store_name(uint8_t motor, const char *name) {
+    uint8_t *stored = &escs[motor_pins[motor]].flash[NAME_OFFSET];
+    memset(stored, 0, AM32_BOARD_NAME_SIZE);
+    memcpy(stored, name, strlen(name));
+}
+
 void esc_firmware_update_send_status(esc_firmware_update_status_t status, uint8_t motor,
                                      esc_firmware_update_error_t error, uint32_t value) {
     assert(status_count < MAX_STATUSES);
     statuses[status_count++] = (status_record_t){status, motor, error, value};
+    if (replace_when_first_is_done && status == ESC_FIRMWARE_UPDATE_STATUS_MOTOR_DONE) {
+        replace_when_first_is_done = false;
+        store_name(NUM_MOTORS - 1, "OTHER_BOARD_F421");
+    }
 }
 
 static void take_pending_interrupt(void) {
@@ -220,9 +249,87 @@ static bool packet_crc_ok(const sim_esc_t *esc) {
     return esc->packet[payload] == (uint8_t)crc && esc->packet[payload + 1] == (uint8_t)(crc >> 8);
 }
 
+static esc_fault_t active_fault(const sim_esc_t *esc) {
+    return esc->lock_verified || esc->fault_from_start ? esc->fault : FAULT_NONE;
+}
+
+static bool power_fails(sim_esc_t *esc) {
+    if (esc->steps_to_cut == 0) {
+        esc->dead = true;
+    } else if (esc->steps_to_cut != NEVER_CUT) {
+        esc->steps_to_cut--;
+    }
+    return esc->dead;
+}
+
+/* Erases a page when a write starts at its beginning, then programs ascending
+ * words, which can only clear bits. Losing power leaves the operation half done. */
+static bool write_flash(sim_esc_t *esc, size_t offset, const uint8_t *data, size_t length) {
+    if (offset % FLASH_PAGE_SIZE == 0) {
+        bool cut = power_fails(esc);
+        memset(&esc->flash[offset], 0xFF, cut ? FLASH_PAGE_SIZE / 2u : FLASH_PAGE_SIZE);
+        if (cut) {
+            return false;
+        }
+    }
+    for (size_t at = offset; at < offset + length; at += FLASH_WORD) {
+        bool exact = at >= NAME_OFFSET || at < COARSE_STEP;
+        bool cut = (exact || at % COARSE_STEP == 0) && power_fails(esc);
+        for (size_t i = 0; i < (cut ? FLASH_WORD / 2u : FLASH_WORD); ++i) {
+            esc->flash[at + i] &= data[at - offset + i];
+        }
+        if (cut) {
+            return false;
+        }
+    }
+    return memcmp(&esc->flash[offset], data, length) == 0;
+}
+
+/* Power returns: the bootloader starts from scratch. */
+static void restore_power(sim_esc_t *esc) {
+    esc->dead = false;
+    esc->steps_to_cut = NEVER_CUT;
+    esc->lose_ack_of_write = 0;
+    esc->expect_payload = false;
+    esc->buffer_length = 0;
+    memset(esc->buffer, 0, sizeof(esc->buffer));
+    esc->address = 0;
+    esc->packet_length = 0;
+    esc->framing_errors = 0;
+    esc->response_length = 0;
+    esc->running = false;
+}
+
+/* The bootloader's own checks before it starts the application. */
+static bool can_start(const sim_esc_t *esc) {
+    return esc->flash[TEST_IMAGE_SIZE] == AM32_START_ALLOWED;
+}
+
 static void process_packet(sim_esc_t *esc) {
+    const esc_fault_t fault = active_fault(esc);
     const uint8_t *packet = esc->packet;
-    if (esc->framing_errors > 0 || esc->packet_length < 4) {
+    if (esc->dead || esc->framing_errors > 0 || esc->packet_length < 4) {
+        return;
+    }
+    if (esc->expect_payload) {
+        /* Nothing else is understood until the payload arrives intact. */
+        bool intact = esc->packet_length == (size_t)esc->buffer_length + 2 && packet_crc_ok(esc);
+        if (intact && esc->damage_payloads > 0) {
+            esc->damage_payloads--;
+            intact = false;
+        }
+        if (!intact) {
+            const uint8_t bad_crc = AM32_BAD_CRC;
+            respond(esc, &bad_crc, 1);
+            return;
+        }
+        memcpy(esc->buffer, packet, esc->buffer_length);
+        esc->expect_payload = false;
+        const uint8_t ack = AM32_ACK;
+        respond_after(esc, &ack, 1, payload_reply_us);
+        if (payload_reply_us != TURNAROUND_US) {
+            raise_interrupt(now_us);
+        }
         return;
     }
     if (esc->packet_length == 17 && packet[8] == 13 && packet[9] == 66 && packet[16] == 0x7D) {
@@ -235,24 +342,12 @@ static void process_packet(sim_esc_t *esc) {
         respond(esc, info, sizeof(info));
         return;
     }
-    if (esc->fault == FAULT_SILENT) {
+    if (fault == FAULT_SILENT) {
         return;
     }
     if (!packet_crc_ok(esc)) {
-        const uint8_t bad_crc = 0xC1u;
-        esc->expect_payload = false;
+        const uint8_t bad_crc = AM32_BAD_CRC;
         respond(esc, &bad_crc, 1);
-        return;
-    }
-    if (esc->expect_payload) {
-        assert(esc->packet_length == (size_t)esc->buffer_length + 2);
-        memcpy(esc->buffer, packet, esc->buffer_length);
-        esc->expect_payload = false;
-        const uint8_t ack = AM32_ACK;
-        respond_after(esc, &ack, 1, payload_reply_us);
-        if (payload_reply_us != TURNAROUND_US) {
-            raise_interrupt(now_us);
-        }
         return;
     }
     switch (packet[0]) {
@@ -266,19 +361,30 @@ static void process_packet(sim_esc_t *esc) {
         break;
     case AM32_COMMAND_PROGRAM_FLASH: {
         size_t offset = (size_t)esc->address - 0x1000u;
-        assert(offset + esc->buffer_length <= TEST_IMAGE_SIZE);
-        if (esc->fault == FAULT_NAK_PROGRAM) {
+        assert(offset + esc->buffer_length <= FLASH_SIZE);
+        if (fault == FAULT_NAK_PROGRAM) {
             const uint8_t bad_command = 0xC2u;
             respond(esc, &bad_command, 1);
             break;
         }
-        memcpy(&esc->flash[offset], esc->buffer, esc->buffer_length);
-        if (esc->fault == FAULT_CORRUPT_WRITE) {
-            esc->flash[offset + 5] ^= 0x01u;
+        if (offset == TEST_IMAGE_SIZE) {
+            esc->buffer[AM32_SETTINGS_BOOTLOADER_VERSION] = BOOTLOADER_VERSION;
         }
         esc->writes++;
+        if (!write_flash(esc, offset, esc->buffer, esc->buffer_length)) {
+            const uint8_t bad_ack = 0xC1u;
+            if (!esc->dead) {
+                respond(esc, &bad_ack, 1);
+            }
+            break;
+        }
+        if (fault == FAULT_CORRUPT_WRITE) {
+            esc->flash[offset + 5] ^= 0x01u;
+        }
         const uint8_t ack = AM32_ACK;
-        respond_after(esc, &ack, 1, program_reply_us);
+        if (esc->writes != esc->lose_ack_of_write) {
+            respond_after(esc, &ack, 1, program_reply_us);
+        }
         break;
     }
     case AM32_COMMAND_READ_FLASH: {
@@ -287,19 +393,25 @@ static void process_packet(sim_esc_t *esc) {
         uint8_t response[AM32_PROGRAM_CHUNK_SIZE + 3];
         memcpy(response, &esc->flash[offset], length);
         append_crc(response, length);
+        if (esc->refuse_reads) {
+            response[length] ^= 0xFFu;
+        }
         response[length + 2] = AM32_ACK;
-        respond(esc, response, esc->fault == FAULT_SHORT_READ ? 100 : length + 3);
-        if (esc->fault == FAULT_SLOW_READ) {
+        respond(esc, response, fault == FAULT_SHORT_READ && length > 100 ? 100 : length + 3);
+        if (fault == FAULT_SLOW_READ) {
             esc->response_gap_us = SLOW_READ_GAP_US;
         }
-        if (esc->fault == FAULT_READ_FRAMING_ONCE && !esc->fault_used) {
+        if (fault == FAULT_READ_FRAMING_ONCE && !esc->fault_used) {
             esc->fault_used = true;
             esc->response_bad_stop_byte = 3;
+        }
+        if (offset == TEST_IMAGE_SIZE && esc->flash[offset] == AM32_START_LOCKED) {
+            esc->lock_verified = true;
         }
         break;
     }
     case AM32_COMMAND_RUN:
-        esc->running = true;
+        esc->running = can_start(esc);
         break;
     default:
         assert(!"unexpected bootloader command");
@@ -375,8 +487,9 @@ void gpio_init(uint pin) {
 
 static void process_command(sim_esc_t *esc) {
     bool handshake = esc->packet_length == 17;
+    const esc_fault_t fault = active_fault(esc);
     process_packet(esc);
-    if (!handshake && esc->fault == FAULT_BAD_STOP_BIT) {
+    if (!handshake && fault == FAULT_BAD_STOP_BIT) {
         esc->response_bad_stop = true;
     }
 }
@@ -428,7 +541,7 @@ bool gpio_get(uint pin) {
     take_pending_interrupt();
     sim_esc_t *esc = &escs[pin];
     uint64_t at = now_us;
-    now_us += io_cost_us;
+    now_us += skip_empty_slots && esc->kind == ESC_ABSENT ? AM32_BIT_TIME_US : io_cost_us;
     bool level = line_level(esc, pin, at);
     if (!level && !esc->response_seen_low) {
         /* An interrupt arriving just as the Pico sees the start edge. */
@@ -443,11 +556,30 @@ bool gpio_get(uint pin) {
 
 static uint8_t image[TEST_IMAGE_SIZE];
 
+/* Settings of an ESC that has run before. */
+static uint8_t stored_setting(size_t index) {
+    return index == AM32_SETTINGS_START                ? AM32_START_ALLOWED
+           : index == AM32_SETTINGS_BOOTLOADER_VERSION ? BOOTLOADER_VERSION
+           : index < 192                               ? (uint8_t)(index * 5u + 7u)
+                                                       : 0xFFu;
+}
+
+static bool settings_kept(const sim_esc_t *esc) {
+    for (size_t i = 0; i < AM32_SETTINGS_SIZE; ++i) {
+        if (esc->flash[TEST_IMAGE_SIZE + i] != stored_setting(i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void reset_bench(const esc_kind_t kinds[NUM_MOTORS]) {
     memset(escs, 0, sizeof(escs));
     memset(pin_output, 0, sizeof(pin_output));
     status_count = 0;
     warning_count = 0;
+    skip_empty_slots = false;
+    replace_when_first_is_done = false;
     now_us = 0;
     io_cost_us = 0;
     program_reply_us = PROGRAM_REPLY_US;
@@ -469,6 +601,11 @@ static void reset_bench(const esc_kind_t kinds[NUM_MOTORS]) {
     }
     for (uint8_t motor = 0; motor < NUM_MOTORS; ++motor) {
         escs[motor_pins[motor]].kind = kinds[motor];
+        escs[motor_pins[motor]].steps_to_cut = NEVER_CUT;
+        store_name(motor, (const char *)&image[NAME_OFFSET]);
+        for (size_t i = 0; i < AM32_SETTINGS_SIZE; ++i) {
+            escs[motor_pins[motor]].flash[TEST_IMAGE_SIZE + i] = stored_setting(i);
+        }
     }
 }
 
@@ -556,7 +693,7 @@ static void test_wrong_target_stops_the_bank_before_any_write(void) {
     assert(!flash(&error, &failed_motor, &modified));
     assert(error == ESC_FIRMWARE_UPDATE_ERROR_WRONG_TARGET);
     assert(failed_motor == 7 && !modified);
-    assert(escs[motor_pins[0]].writes == 0 && escs[motor_pins[0]].running);
+    assert(escs[motor_pins[0]].writes == 0 && !escs[motor_pins[0]].running);
     assert(escs[motor_pins[7]].writes == 0);
     assert(first_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_BEGIN) == status_count);
     assert(warning_count == 1);
@@ -592,7 +729,8 @@ static void assert_full_bank_flashes(void) {
     assert(error == ESC_FIRMWARE_UPDATE_ERROR_NONE && failed_motor == UINT8_MAX);
     for (uint8_t motor = 0; motor < NUM_MOTORS; ++motor) {
         assert(memcmp(escs[motor_pins[motor]].flash, image, TEST_IMAGE_SIZE) == 0);
-        assert(escs[motor_pins[motor]].writes == (TEST_IMAGE_SIZE + 255u) / 256u);
+        assert(escs[motor_pins[motor]].writes == TEST_IMAGE_SIZE / 256u + 2u);
+        assert(settings_kept(&escs[motor_pins[motor]]) && escs[motor_pins[motor]].running);
         assert(escs[motor_pins[motor]].collisions == 0);
     }
 }
@@ -730,13 +868,15 @@ static void test_reply_that_stops_early_releases_interrupts_quickly(void) {
     esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_ABSENT, ESC_ABSENT, ESC_ABSENT,
                                     ESC_ABSENT,  ESC_ABSENT, ESC_ABSENT, ESC_ABSENT};
     reset_bench(kinds);
+    /* The first long reply is the settings page, read before any write. */
     escs[motor_pins[0]].fault = FAULT_SHORT_READ;
+    escs[motor_pins[0]].fault_from_start = true;
     esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
     uint8_t failed_motor = UINT8_MAX;
     bool modified = false;
 
     assert(!flash(&error, &failed_motor, &modified));
-    assert(error == ESC_FIRMWARE_UPDATE_ERROR_VERIFY && failed_motor == 0);
+    assert(error == ESC_FIRMWARE_UPDATE_ERROR_WRONG_BOARD && failed_motor == 0 && !modified);
     uint64_t short_reply_us = 100u * UART_BYTE_US;
     assert(longest_masked_listen_us >= short_reply_us);
     assert(longest_masked_listen_us <=
@@ -795,13 +935,238 @@ static void test_retry_waits_for_the_rest_of_a_failed_reply(void) {
                                "(start/stop bit) at byte 3") == 0);
 }
 
+static const esc_kind_t full_bank[NUM_MOTORS] = {ESC_PRESENT, ESC_PRESENT, ESC_PRESENT,
+                                                 ESC_PRESENT, ESC_PRESENT, ESC_PRESENT,
+                                                 ESC_PRESENT, ESC_PRESENT};
+
+/* Expects the bank to stop at ESC 5 without a single write to any ESC. */
+static void assert_board_refused(const char *warning) {
+    esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
+    uint8_t failed_motor = 0;
+    bool modified = true;
+
+    assert(!flash(&error, &failed_motor, &modified));
+    assert(error == ESC_FIRMWARE_UPDATE_ERROR_WRONG_BOARD && failed_motor == 4 && !modified);
+    assert(first_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_BEGIN) == status_count);
+    for (uint8_t motor = 0; motor < NUM_MOTORS; ++motor) {
+        assert(escs[motor_pins[motor]].writes == 0 && !escs[motor_pins[motor]].running);
+    }
+    assert(warning_count == 1 && strcmp(warnings[0], warning) == 0);
+    /* The caller starts the others when nothing was modified, but not this one. */
+    am32_bootloader_run_all(failed_motor);
+    for (uint8_t motor = 0; motor < NUM_MOTORS; ++motor) {
+        assert(escs[motor_pins[motor]].running == (motor != 4));
+    }
+}
+
+/* Boards with the same chip pass the handshake but need other pins or dead
+ * time. An ESC without a name could be any of them. */
+static void test_another_board_stops_the_bank_before_any_write(void) {
+    const char *names[] = {"OTHER_BOARD_F421", "TEST_BOARD_F42", "TEST_BOARD_F421X", ""};
+    for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); ++n) {
+        char expected[LOG_MAX_MESSAGE_SIZE + 1];
+        reset_bench(full_bank);
+        store_name(4, names[n]);
+        (void)snprintf(expected, sizeof(expected),
+                       "ESC 5 is another board than the firmware is for: \"%s\"", names[n]);
+        assert_board_refused(expected);
+    }
+}
+
+static void test_erased_esc_is_refused(void) {
+    reset_bench(full_bank);
+    memset(escs[motor_pins[4]].flash, 0xFF, FLASH_SIZE);
+    assert_board_refused("ESC 5 is another board than the firmware is for: "
+                         "\"????????????????????????????????\"");
+}
+
+static void test_lock_of_another_board_is_refused(void) {
+    reset_bench(full_bank);
+    sim_esc_t *esc = &escs[motor_pins[4]];
+    store_name(4, "");
+    esc->flash[TEST_IMAGE_SIZE] = AM32_START_LOCKED;
+    memcpy(&esc->flash[TEST_IMAGE_SIZE + AM32_SETTINGS_LOCK_NAME], "OTHER_BOARD_F421", 17);
+    assert_board_refused("ESC 5 is another board than the firmware is for: \"\"");
+}
+
+static void test_name_comparison_ignores_bytes_after_the_name(void) {
+    reset_bench(full_bank);
+    memset(&escs[motor_pins[4]].flash[NAME_OFFSET + strlen("TEST_BOARD_F421") + 1], 0xAB, 4);
+    assert_full_bank_flashes();
+}
+
+static void test_unreadable_board_name_stops_the_bank(void) {
+    reset_bench(full_bank);
+    escs[motor_pins[4]].refuse_reads = true;
+    assert_board_refused("ESC 5 did not report its board name");
+
+    reset_bench(full_bank);
+    escs[motor_pins[4]].fault = FAULT_BAD_STOP_BIT;
+    escs[motor_pins[4]].fault_from_start = true;
+    assert_board_refused("ESC 5 did not report its board name");
+}
+
+static void test_esc_without_settings_gets_defaults(void) {
+    reset_bench(full_bank);
+    sim_esc_t *esc = &escs[motor_pins[4]];
+    memset(&esc->flash[TEST_IMAGE_SIZE], 0xFF, FLASH_PAGE_SIZE);
+    esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_VERIFY;
+    uint8_t failed_motor = 0;
+    bool modified = false;
+
+    assert(flash(&error, &failed_motor, &modified));
+    /* The application replaces settings older than its own version. */
+    assert(esc->running && esc->flash[TEST_IMAGE_SIZE + AM32_SETTINGS_VERSION] == 0);
+}
+
+/* The bank is checked first, but the last ESC waits minutes for its turn. */
+static void test_esc_replaced_while_waiting_is_not_written(void) {
+    reset_bench(full_bank);
+    replace_when_first_is_done = true;
+    esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
+    uint8_t failed_motor = 0;
+    bool modified = false;
+
+    assert(!flash(&error, &failed_motor, &modified));
+    assert(error == ESC_FIRMWARE_UPDATE_ERROR_WRONG_BOARD && failed_motor == 7 && modified);
+    assert(escs[motor_pins[7]].writes == 0);
+}
+
+/* The bootloader waits for a damaged payload to be sent again, and would take
+ * any other command for it. */
+static void test_damaged_payload_is_sent_again(void) {
+    reset_bench(full_bank);
+    escs[motor_pins[4]].damage_payloads = AM32_PROGRAM_ATTEMPTS - 1u;
+    assert_full_bank_flashes();
+    assert(warning_count == 0);
+}
+
+/* A lost reply makes the flasher repeat a write that succeeded. */
+static void test_lost_program_reply_is_retried(void) {
+    for (unsigned write = 1; write <= TEST_IMAGE_SIZE / 256u + 2u; ++write) {
+        reset_bench(full_bank);
+        sim_esc_t *esc = &escs[motor_pins[4]];
+        esc->lose_ack_of_write = write;
+        esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_VERIFY;
+        uint8_t failed_motor = 0;
+        bool modified = false;
+        assert(flash(&error, &failed_motor, &modified));
+        assert(memcmp(esc->flash, image, TEST_IMAGE_SIZE) == 0 && settings_kept(esc));
+    }
+}
+
+/* Either the settings the motor needs, or a request for the defaults. */
+static bool settings_usable(const sim_esc_t *esc) {
+    const uint8_t *settings = &esc->flash[TEST_IMAGE_SIZE];
+    for (size_t i = 0; i <= AM32_SETTINGS_AUTO_ADVANCE; ++i) {
+        if (settings[i] != stored_setting(i)) {
+            return settings[AM32_SETTINGS_VERSION] == 0;
+        }
+    }
+    return true;
+}
+
+/* Cuts one ESC's power at every step of its flash. After power returns, it must
+ * never start a mix of old and new firmware, and a plain retry must succeed,
+ * without anything the Pico or Pi remembers. Returns the number of steps. */
+static uint32_t cut_power_at_every_step(unsigned lose_ack_of_write) {
+    const esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_ABSENT, ESC_ABSENT, ESC_ABSENT,
+                                          ESC_ABSENT,  ESC_ABSENT, ESC_ABSENT, ESC_ABSENT};
+    static uint8_t old_firmware[TEST_IMAGE_SIZE];
+    for (uint32_t cut = 0;; ++cut) {
+        reset_bench(kinds);
+        skip_empty_slots = true;
+        sim_esc_t *esc = &escs[motor_pins[0]];
+        memset(esc->flash, 0x11, NAME_OFFSET);
+        memcpy(old_firmware, esc->flash, TEST_IMAGE_SIZE);
+        esc->steps_to_cut = cut;
+        esc->lose_ack_of_write = lose_ack_of_write;
+        esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
+        uint8_t failed_motor = 0;
+        bool modified = false;
+        bool flashed = flash(&error, &failed_motor, &modified);
+        if (!esc->dead) {
+            assert(flashed && settings_kept(esc));
+            return cut;
+        }
+        assert(!flashed && failed_motor == 0 && modified);
+        assert(!can_start(esc) || memcmp(esc->flash, old_firmware, TEST_IMAGE_SIZE) == 0 ||
+               memcmp(esc->flash, image, TEST_IMAGE_SIZE) == 0);
+
+        restore_power(esc);
+        status_count = 0;
+        warning_count = 0;
+        assert(flash(&error, &failed_motor, &modified));
+        assert(memcmp(esc->flash, image, TEST_IMAGE_SIZE) == 0 && esc->running);
+        assert(settings_usable(esc));
+    }
+}
+
+static void test_power_cut_at_any_step_is_recoverable(void) {
+    uint32_t steps = cut_power_at_every_step(0);
+    /* Every word of both settings writes, after an erase each. */
+    assert(steps > 2u * (1u + AM32_SETTINGS_SIZE / FLASH_WORD));
+    /* Also while the lock, the page with the name, or the unlock is repeated. */
+    const unsigned repeated[] = {1, 2 + FLASH_PAGE_SIZE / 256u, 2 + TEST_IMAGE_SIZE / 256u};
+    for (size_t i = 0; i < sizeof(repeated) / sizeof(repeated[0]); ++i) {
+        assert(cut_power_at_every_step(repeated[i]) > steps);
+    }
+}
+
+/* Once the name in the application is erased, only the lock still holds it. A
+ * second power cut, early in the retry, must not lose that one too. */
+static void test_second_power_cut_is_recoverable(void) {
+    const esc_kind_t kinds[NUM_MOTORS] = {ESC_PRESENT, ESC_ABSENT, ESC_ABSENT, ESC_ABSENT,
+                                          ESC_ABSENT,  ESC_ABSENT, ESC_ABSENT, ESC_ABSENT};
+    sim_esc_t *esc = &escs[motor_pins[0]];
+    esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
+    uint8_t failed_motor = 0;
+    bool modified = false;
+    uint32_t first_cut = 0;
+    do {
+        reset_bench(kinds);
+        skip_empty_slots = true;
+        esc->steps_to_cut = first_cut++;
+        assert(!flash(&error, &failed_motor, &modified));
+    } while (esc->flash[NAME_OFFSET] != 0xFF);
+
+    static sim_esc_t interrupted;
+    interrupted = *esc;
+    for (uint32_t second_cut = 0; second_cut < 2u * AM32_SETTINGS_SIZE / FLASH_WORD; ++second_cut) {
+        *esc = interrupted;
+        restore_power(esc);
+        esc->steps_to_cut = second_cut;
+        status_count = 0;
+        warning_count = 0;
+        (void)flash(&error, &failed_motor, &modified);
+        restore_power(esc);
+        status_count = 0;
+        warning_count = 0;
+        assert(flash(&error, &failed_motor, &modified));
+        assert(memcmp(esc->flash, image, TEST_IMAGE_SIZE) == 0 && esc->running);
+    }
+}
+
 int main(void) {
     for (size_t i = 0; i < TEST_IMAGE_SIZE; ++i) {
         image[i] = (uint8_t)(i * 7u + 3u);
     }
+    memset(&image[NAME_OFFSET], 0, AM32_BOARD_NAME_SIZE);
+    memcpy(&image[NAME_OFFSET], "TEST_BOARD_F421", strlen("TEST_BOARD_F421"));
     test_flashes_only_the_escs_that_answer();
     test_fails_without_writing_when_no_esc_answers();
     test_wrong_target_stops_the_bank_before_any_write();
+    test_another_board_stops_the_bank_before_any_write();
+    test_name_comparison_ignores_bytes_after_the_name();
+    test_unreadable_board_name_stops_the_bank();
+    test_erased_esc_is_refused();
+    test_lock_of_another_board_is_refused();
+    test_esc_without_settings_gets_defaults();
+    test_esc_replaced_while_waiting_is_not_written();
+    test_damaged_payload_is_sent_again();
+    test_lost_program_reply_is_retried();
+    test_power_cut_at_any_step_is_recoverable();
+    test_second_power_cut_is_recoverable();
     test_full_bank_flashes_every_esc_without_skips();
     test_bit_timing_does_not_accumulate_per_bit_overhead();
     test_pending_interrupt_waits_for_payload_ack();
