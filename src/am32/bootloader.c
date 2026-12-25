@@ -18,6 +18,7 @@
 #define AM32_HALF_BIT_TIME_US 26u
 #define AM32_BYTE_TIME_US (10u * AM32_BIT_TIME_US)
 #define AM32_ACK 0x30u
+#define AM32_BAD_CRC 0xC2u
 #define AM32_COMMAND_RUN 0x00u
 #define AM32_COMMAND_PROGRAM_FLASH 0x01u
 #define AM32_COMMAND_READ_FLASH 0x03u
@@ -55,6 +56,24 @@
 #define AM32_BOOTLOADER_PROTOCOL_MIN 1u
 #define AM32_EXPECTED_PIN_CODE 0x14u
 #define AM32_EXPECTED_FLASH_SIZE 0x1Fu
+// Every AM32 image ends with its board name, padded with zeros. It is the only
+// thing that tells apart boards with the same chip but other pins or dead time.
+#define AM32_BOARD_NAME_SIZE 32u
+#define AM32_APPLICATION_OFFSET 0x1000u
+// The bootloader starts the application only if the first settings byte is 0x01.
+// The flasher therefore locks an ESC before it changes the application, by
+// clearing that byte, and unlocks it once everything is verified. The lock also
+// keeps the board name, in bytes the application does not use, because the name in
+// the image is erased on the way. An ESC that loses power at any point stays in
+// its bootloader and can still say which board it is.
+#define AM32_SETTINGS_SIZE 256u
+#define AM32_SETTINGS_START 0u
+#define AM32_SETTINGS_VERSION 1u
+#define AM32_SETTINGS_BOOTLOADER_VERSION 2u // the bootloader fills this in itself
+#define AM32_SETTINGS_AUTO_ADVANCE 47u      // last setting that is never 0xFF
+#define AM32_SETTINGS_LOCK_NAME 224u
+#define AM32_START_ALLOWED 0x01u
+#define AM32_START_LOCKED 0x00u
 
 // Outcome of one bootloader reply, kept so a failed write can be explained.
 typedef enum {
@@ -323,7 +342,17 @@ static am32_reply_t set_buffer(uint pin, const uint8_t *data, uint16_t length) {
     uint8_t payload[AM32_PROGRAM_CHUNK_SIZE + 2];
     memcpy(payload, data, length);
     append_crc(payload, length);
-    return send_for_ack(pin, payload, (size_t)length + 2);
+    am32_reply_t reply = {AM32_REPLY_NO_START, 0, 0};
+    for (uint8_t attempt = 0; attempt < AM32_PROGRAM_ATTEMPTS; ++attempt) {
+        reply = send_for_ack(pin, payload, (size_t)length + 2);
+        // After a damaged payload the bootloader takes no command, not even a
+        // handshake, until the payload arrives intact. After any other reply it
+        // may be waiting for a command, which a payload must not be mistaken for.
+        if (reply.result != AM32_REPLY_NOT_ACK || reply.byte != AM32_BAD_CRC) {
+            break;
+        }
+    }
+    return reply;
 }
 
 static am32_reply_t program_buffer(uint pin) {
@@ -332,8 +361,8 @@ static am32_reply_t program_buffer(uint pin) {
     return send_for_ack(pin, packet, sizeof(packet));
 }
 
-// Reads the chunk back after its address is set and compares it with data.
-static am32_reply_t verify_flash(uint pin, const uint8_t *data, uint16_t length) {
+// Reads length bytes from the address that was set before.
+static am32_reply_t read_flash(uint pin, uint8_t *data, uint16_t length) {
     uint8_t command[4] = {AM32_COMMAND_READ_FLASH, (uint8_t)length, 0, 0};
     append_crc(command, 2);
 
@@ -350,9 +379,20 @@ static am32_reply_t verify_flash(uint pin, const uint8_t *data, uint16_t length)
     if (response[length + 2] != AM32_ACK) {
         return (am32_reply_t){AM32_REPLY_NOT_ACK, response[length + 2], (uint16_t)(length + 2)};
     }
+    memcpy(data, response, length);
+    return reply;
+}
+
+// Reads the chunk back after its address is set and compares it with data.
+static am32_reply_t verify_flash(uint pin, const uint8_t *data, uint16_t length, bool settings) {
+    uint8_t stored[AM32_PROGRAM_CHUNK_SIZE];
+    am32_reply_t reply = read_flash(pin, stored, length);
+    if (reply.result != AM32_REPLY_OK) {
+        return reply;
+    }
     for (uint16_t i = 0; i < length; ++i) {
-        if (response[i] != data[i]) {
-            return (am32_reply_t){AM32_REPLY_MISMATCH, response[i], i};
+        if (stored[i] != data[i] && !(settings && i == AM32_SETTINGS_BOOTLOADER_VERSION)) {
+            return (am32_reply_t){AM32_REPLY_MISMATCH, stored[i], i};
         }
     }
     return reply;
@@ -373,10 +413,12 @@ static bool target_matches(const uint8_t *device_info) {
            device_info[7] >= AM32_BOOTLOADER_PROTOCOL_MIN && device_info[8] == AM32_ACK;
 }
 
-static void run_all(void) {
+void am32_bootloader_run_all(uint8_t except_motor) {
     const uint8_t run_command[4] = {AM32_COMMAND_RUN, 0, 0, 0};
     for (uint8_t motor = 0; motor < NUM_MOTORS; ++motor) {
-        send_bytes(motor_pins[motor], run_command, sizeof(run_command));
+        if (motor != except_motor) {
+            send_bytes(motor_pins[motor], run_command, sizeof(run_command));
+        }
         gpio_disable_pulls(motor_pins[motor]);
     }
 }
@@ -399,6 +441,67 @@ static bool wait_for_motor(uint8_t motor, esc_firmware_update_error_t *error) {
         sleep_ms(70);
     }
     *error = ESC_FIRMWARE_UPDATE_ERROR_BOOTLOADER_CONNECT;
+    return false;
+}
+
+static bool read_range(uint8_t motor, uint16_t address, uint8_t *data, uint16_t length) {
+    uint pin = motor_pins[motor];
+    for (uint8_t attempt = 0; attempt < AM32_PROGRAM_ATTEMPTS; ++attempt) {
+        if (set_address(pin, address).result == AM32_REPLY_OK &&
+            read_flash(pin, data, length).result == AM32_REPLY_OK) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Compares names up to and including the terminating zero.
+static bool board_name_matches(const uint8_t *stored, const uint8_t *wanted) {
+    for (uint8_t i = 0; i < AM32_BOARD_NAME_SIZE; ++i) {
+        if (stored[i] != wanted[i]) {
+            return false;
+        }
+        if (wanted[i] == 0) {
+            break;
+        }
+    }
+    return true;
+}
+
+// The name is the last part of the lock to be written, so it proves that the
+// settings before it are complete.
+static bool locked_for_board(const uint8_t *settings, const uint8_t *wanted) {
+    return settings[AM32_SETTINGS_START] == AM32_START_LOCKED &&
+           board_name_matches(&settings[AM32_SETTINGS_LOCK_NAME], wanted);
+}
+
+static void log_wrong_board(uint8_t motor, const uint8_t *stored) {
+    char name[AM32_BOARD_NAME_SIZE + 1u] = {0};
+    for (uint8_t i = 0; i < AM32_BOARD_NAME_SIZE && stored[i] != 0; ++i) {
+        name[i] = stored[i] >= ' ' && stored[i] <= '~' ? (char)stored[i] : '?';
+    }
+    log_warnf("ESC %u is another board than the firmware is for: \"%s\"", motor + 1u, name);
+}
+
+// Confirms that the ESC is the board the image was built for, from the installed
+// firmware or from the lock of an interrupted flash. Returns its settings page.
+static bool confirm_board(uint8_t motor, const uint8_t *image, uint16_t image_size,
+                          uint8_t *settings, esc_firmware_update_error_t *error) {
+    const uint16_t name_offset = image_size - AM32_BOARD_NAME_SIZE;
+    const uint8_t *wanted = &image[name_offset];
+    uint8_t stored[AM32_BOARD_NAME_SIZE];
+    *error = ESC_FIRMWARE_UPDATE_ERROR_WRONG_BOARD;
+    if (!read_range(motor, (uint16_t)(AM32_APPLICATION_OFFSET + name_offset), stored,
+                    sizeof(stored)) ||
+        !read_range(motor, (uint16_t)(AM32_APPLICATION_OFFSET + image_size), settings,
+                    AM32_SETTINGS_SIZE)) {
+        log_warnf("ESC %u did not report its board name", motor + 1u);
+        return false;
+    }
+    if (board_name_matches(stored, wanted) || locked_for_board(settings, wanted)) {
+        return true;
+    }
+    log_wrong_board(motor, stored);
     return false;
 }
 
@@ -440,9 +543,9 @@ static void log_write_failure(uint8_t motor, uint16_t offset, uint8_t attempt, c
 }
 
 static bool program_chunk(uint8_t motor, const uint8_t *data, uint16_t offset, uint16_t length,
-                          esc_firmware_update_error_t *error) {
+                          bool settings, esc_firmware_update_error_t *error) {
     uint pin = motor_pins[motor];
-    uint16_t address = (uint16_t)(0x1000u + offset);
+    uint16_t address = (uint16_t)(AM32_APPLICATION_OFFSET + offset);
 
     for (uint8_t attempt = 0; attempt < AM32_PROGRAM_ATTEMPTS; ++attempt) {
         const char *step = "set_address";
@@ -462,7 +565,7 @@ static bool program_chunk(uint8_t motor, const uint8_t *data, uint16_t offset, u
         }
         if (reply.result == AM32_REPLY_OK) {
             step = "verify";
-            reply = verify_flash(pin, data, length);
+            reply = verify_flash(pin, data, length, settings);
         }
         if (reply.result == AM32_REPLY_OK) {
             return true;
@@ -471,6 +574,63 @@ static bool program_chunk(uint8_t motor, const uint8_t *data, uint16_t offset, u
         log_write_failure(motor, offset, attempt, step, reply);
     }
     return false;
+}
+
+// Settings are written in ascending order, so a power cut leaves the rest erased.
+static bool settings_complete(const uint8_t *settings) {
+    return settings[AM32_SETTINGS_START] == AM32_START_ALLOWED &&
+           settings[AM32_SETTINGS_AUTO_ADVANCE] != 0xFFu;
+}
+
+// Stops the bootloader from starting the application, and leaves the settings to
+// restore afterwards in settings.
+static bool lock_motor(uint8_t motor, const uint8_t *image, uint16_t image_size, uint8_t *settings,
+                       esc_firmware_update_error_t *error, bool *modified) {
+    const uint8_t *name = &image[image_size - AM32_BOARD_NAME_SIZE];
+    if (locked_for_board(settings, name)) {
+        // Interrupted earlier. Writing the lock again could lose its name.
+        return true;
+    }
+    if (!settings_complete(settings)) {
+        // Version 0 makes the application load its defaults.
+        memset(settings, 0xFF, AM32_SETTINGS_SIZE);
+        settings[AM32_SETTINGS_VERSION] = 0;
+    }
+    settings[AM32_SETTINGS_START] = AM32_START_LOCKED;
+    memcpy(&settings[AM32_SETTINGS_LOCK_NAME], name, AM32_BOARD_NAME_SIZE);
+    // A failed program command may still have changed flash. Mark the bank unsafe
+    // before issuing the first write, not after its ACK.
+    *modified = true;
+    return program_chunk(motor, settings, image_size, AM32_SETTINGS_SIZE, true, error);
+}
+
+static bool unlock_motor(uint8_t motor, uint16_t image_size, uint8_t *settings,
+                         esc_firmware_update_error_t *error) {
+    settings[AM32_SETTINGS_START] = AM32_START_ALLOWED;
+    memset(&settings[AM32_SETTINGS_LOCK_NAME], 0xFF, AM32_BOARD_NAME_SIZE);
+    return program_chunk(motor, settings, image_size, AM32_SETTINGS_SIZE, true, error);
+}
+
+static bool flash_motor(uint8_t motor, const uint8_t *image, uint16_t image_size,
+                        esc_firmware_update_error_t *error, bool *modified) {
+    uint8_t settings[AM32_SETTINGS_SIZE];
+    // The bank was checked before, but flashing the other ESCs takes minutes in
+    // which this one can have been replaced.
+    if (!confirm_board(motor, image, image_size, settings, error) ||
+        !lock_motor(motor, image, image_size, settings, error, modified)) {
+        return false;
+    }
+    *modified = true;
+    for (uint16_t offset = 0; offset < image_size; offset += AM32_PROGRAM_CHUNK_SIZE) {
+        uint16_t remaining = image_size - offset;
+        uint16_t length = remaining < AM32_PROGRAM_CHUNK_SIZE ? remaining : AM32_PROGRAM_CHUNK_SIZE;
+        if (!program_chunk(motor, &image[offset], offset, length, false, error)) {
+            return false;
+        }
+        esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_BEGIN, motor,
+                                        ESC_FIRMWARE_UPDATE_ERROR_NONE, (uint32_t)offset + length);
+    }
+    return unlock_motor(motor, image_size, settings, error);
 }
 
 bool am32_bootloader_flash_all(const uint8_t *image, uint16_t image_size,
@@ -490,7 +650,7 @@ bool am32_bootloader_flash_all(const uint8_t *image, uint16_t image_size,
     // eight bootloaders can be entered together before programming begins.
     sleep_ms(AM32_BOOTLOADER_ENTRY_MS);
 
-    // Prove that every ESC that answers is the supported target before
+    // Prove that every ESC that answers is the board this image is for before
     // writing the first byte. A wrong target therefore remains a fully
     // recoverable pre-write failure for the entire bank. A slot whose
     // bootloader never answers has no ESC to flash, so it is reported and
@@ -499,19 +659,21 @@ bool am32_bootloader_flash_all(const uint8_t *image, uint16_t image_size,
     for (uint8_t motor = 0; motor < NUM_MOTORS; ++motor) {
         *failed_motor = motor;
         if (wait_for_motor(motor, error)) {
+            uint8_t settings[AM32_SETTINGS_SIZE];
+            if (!confirm_board(motor, image, image_size, settings, error)) {
+                return false;
+            }
             present |= (uint8_t)(1u << motor);
         } else if (*error == ESC_FIRMWARE_UPDATE_ERROR_BOOTLOADER_CONNECT) {
             esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_SKIPPED, motor,
                                             ESC_FIRMWARE_UPDATE_ERROR_BOOTLOADER_CONNECT, 0);
         } else {
-            run_all();
             return false;
         }
     }
     if (present == 0) {
         *error = ESC_FIRMWARE_UPDATE_ERROR_BOOTLOADER_CONNECT;
         *failed_motor = UINT8_MAX;
-        run_all();
         return false;
     }
 
@@ -522,25 +684,14 @@ bool am32_bootloader_flash_all(const uint8_t *image, uint16_t image_size,
         *failed_motor = motor;
         esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_BEGIN, motor,
                                         ESC_FIRMWARE_UPDATE_ERROR_NONE, 0);
-        for (uint16_t offset = 0; offset < image_size; offset += AM32_PROGRAM_CHUNK_SIZE) {
-            uint16_t remaining = image_size - offset;
-            uint16_t length =
-                remaining < AM32_PROGRAM_CHUNK_SIZE ? remaining : AM32_PROGRAM_CHUNK_SIZE;
-            // A failed program command may still have changed flash. Mark the
-            // bank unsafe before issuing the first write, not after its ACK.
-            *modified = true;
-            if (!program_chunk(motor, &image[offset], offset, length, error)) {
-                return false;
-            }
-            esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_BEGIN, motor,
-                                            ESC_FIRMWARE_UPDATE_ERROR_NONE,
-                                            (uint32_t)offset + length);
+        if (!flash_motor(motor, image, image_size, error, modified)) {
+            return false;
         }
         esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_DONE, motor,
                                         ESC_FIRMWARE_UPDATE_ERROR_NONE, image_size);
     }
 
-    run_all();
+    am32_bootloader_run_all(UINT8_MAX);
     *error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
     *failed_motor = UINT8_MAX;
     return true;

@@ -425,6 +425,11 @@ static void handle_config_packet(uint8_t *config_buf) {
 
     if (request.command == MCU_CONTROL_COMMAND_GET_CONTROL_CAPABILITIES) {
         control_runtime_capabilities(request.request_id);
+        if (esc_firmware_recovery_mode) {
+            // A Pi that lost its journal learns only here that it must recover.
+            esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_RECOVERY_REQUIRED, UINT8_MAX,
+                                            ESC_FIRMWARE_UPDATE_ERROR_NONE, 1);
+        }
         return;
     }
     if (request.command == MCU_CONTROL_COMMAND_GET_INFO) {
@@ -581,6 +586,10 @@ static void finish_failed_esc_firmware_flash(bool was_recovery, bool modified, u
                                              esc_firmware_update_error_t error) {
     bool recovery_required = was_recovery || modified;
     esc_firmware_recovery_mode = recovery_required;
+    if (!recovery_required) {
+        // The ESC that was refused may hold incomplete firmware.
+        am32_bootloader_run_all(failed_motor);
+    }
     if (!recovery_required && runtime_config_received) {
         init_current_protocol();
         protocol_initialized = true;
