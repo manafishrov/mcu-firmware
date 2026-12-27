@@ -9,7 +9,9 @@
 
 #define BLUEJAY_SIGNATURE_HIGH 0xE8u
 #define BLUEJAY_SETTINGS_SIZE 0x200u
-#define BLUEJAY_TAG_OFFSET 0x40u // in the settings page
+#define BLUEJAY_TAG_OFFSET 0x40u       // in the settings page
+#define BLUEJAY_SIGNATURE_OFFSET 0x0Du // in the settings page
+#define BLUEJAY_SIGNATURE_SIZE 2u
 #define BLUEJAY_LJMP 0x02u
 #define BLUEJAY_ERASED 0xFFu // also an instruction that does nothing here
 #define BLUEJAY_JUMP_SIZE 3u
@@ -85,12 +87,14 @@ bool bluejay_read_tag(const uint8_t *tag, char *name) {
     return true;
 }
 
+bool bluejay_is_blheli(const uint8_t *info) {
+    return info[0] == '4' && info[1] == '7' && info[2] == '1' &&
+           (info[3] == 'c' || info[3] == 'd') && info[4] == BLUEJAY_SIGNATURE_HIGH &&
+           info[8] == WIRE_ACK;
+}
+
 bool bluejay_identify(uint8_t motor, const uint8_t *info, esc_identity_t *esc) {
-    if (info[0] != '4' || info[1] != '7' || info[2] != '1' || (info[3] != 'c' && info[3] != 'd') ||
-        info[4] != BLUEJAY_SIGNATURE_HIGH || info[8] != WIRE_ACK) {
-        return false;
-    }
-    const bluejay_chip_t *chip = find_chip(info[5]);
+    const bluejay_chip_t *chip = bluejay_is_blheli(info) ? find_chip(info[5]) : NULL;
     if (chip == NULL) {
         return false;
     }
@@ -177,6 +181,42 @@ static bool replace_page(uint8_t motor, uint16_t address, const uint8_t *data, u
     return false;
 }
 
+// The application is complete by now, and loads its defaults unless the settings carry
+// their signature. That is written last, so it never uses settings that are half there.
+static bool finish_settings(uint8_t motor, const bluejay_chip_t *chip, const uint8_t *image,
+                            esc_firmware_update_error_t *error) {
+    const uint16_t rest = BLUEJAY_SIGNATURE_OFFSET + BLUEJAY_SIGNATURE_SIZE;
+    const struct {
+        uint16_t offset;
+        uint16_t length;
+    } parts[] = {
+        {0, BLUEJAY_SIGNATURE_OFFSET},
+        {rest, WIRE_CHUNK_SIZE - rest},
+        {WIRE_CHUNK_SIZE, WIRE_CHUNK_SIZE},
+        {BLUEJAY_SIGNATURE_OFFSET, BLUEJAY_SIGNATURE_SIZE},
+    };
+    for (uint8_t attempt = 0; attempt < BLUEJAY_PAGE_ATTEMPTS; ++attempt) {
+        size_t part = 0;
+        for (; part < sizeof(parts) / sizeof(parts[0]); ++part) {
+            const wire_write_t write = {
+                .address = settings_address(chip) + parts[part].offset,
+                .data = &image[settings_address(chip) + parts[part].offset],
+                .length = parts[part].length,
+                .attempts = 1,
+                .erase = part == 0,
+                .ignored_index = WIRE_VERIFY_ALL,
+            };
+            if (!wire_write(motor, &write, error)) {
+                break;
+            }
+        }
+        if (part == sizeof(parts) / sizeof(parts[0])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Makes the ESC start in its bootloader until its entry is written.
 static bool hold_motor(uint8_t motor, const bluejay_chip_t *chip, const uint8_t *image,
                        esc_firmware_update_error_t *error) {
@@ -223,9 +263,8 @@ bool bluejay_flash(uint8_t motor, const esc_identity_t *esc, const uint8_t *imag
         report_progress(motor, page + chip->page_size);
     }
     uint16_t entry = entry_address(chip);
-    uint16_t settings = settings_address(chip);
     if (!replace_page(motor, entry, &image[entry], BLUEJAY_JUMP_SIZE, error) ||
-        !replace_page(motor, settings, &image[settings], BLUEJAY_SETTINGS_SIZE, error)) {
+        !finish_settings(motor, chip, image, error)) {
         return false;
     }
     report_progress(motor, image_size);

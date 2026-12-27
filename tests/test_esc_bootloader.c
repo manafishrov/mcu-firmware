@@ -95,7 +95,8 @@ typedef struct {
     /* BLHeli bootloader only */
     const bluejay_chip_t *chip;
     bool connected;
-    bool unlucky; /* lost power in a moment nothing can protect */
+    uint8_t signature; /* reported, if not that of the chip */
+    bool unlucky;      /* lost power in a moment nothing can protect */
     uint8_t code[BLHELI_FLASH_SIZE];
     bool written[BLHELI_FLASH_SIZE]; /* since the last erase of its page */
     uint8_t received[WIRE_CHUNK_SIZE + 2];
@@ -408,7 +409,9 @@ static void blheli_packet(sim_esc_t *esc) {
         if (esc->packet_length >= length &&
             memcmp(&packet[esc->packet_length - length], hello, length) == 0) {
             const uint8_t info[WIRE_DEVICE_INFO_SIZE] = {
-                '4', '7', '1', 'd', 0xE8, esc->chip->signature, 6, 1, WIRE_ACK,
+                '4', '7',  '1',
+                'd', 0xE8, esc->signature ? esc->signature : esc->chip->signature,
+                6,   1,    WIRE_ACK,
             };
             esc->connected = true;
             blheli_respond(esc, info, sizeof(info));
@@ -746,7 +749,7 @@ static void reset_bench(const esc_kind_t kinds[NUM_MOTORS]) {
     memset(pin_output, 0, sizeof(pin_output));
     chosen_by_hand = false;
     motor_mask = 0xFF;
-    memset(engines, 0, sizeof(engines));
+    memset(is_blheli, 0, sizeof(is_blheli));
     memset(scanned, 0, sizeof(scanned));
     memset(reported, 0, sizeof(reported));
     status_count = 0;
@@ -1353,6 +1356,8 @@ static void make_blheli_image(uint8_t *out, const bluejay_chip_t *chip, uint8_t 
     memset(&out[entry_page(chip)], 0xFF, chip->page_size);
     const uint8_t program[] = {BLUEJAY_LJMP, 0x0A, fill};
     memcpy(&out[entry_address(chip)], program, sizeof(program));
+    out[settings + 0x0Du] = 0x55;
+    out[settings + 0x0Eu] = 0xAA;
     memset(&out[settings + 0x90u], 0xFF, 0x200u - 0x90u);
     memset(&out[settings + 0x40u], ' ', BLUEJAY_TAG_SIZE);
     memcpy(&out[settings + 0x40u], tag, strlen(tag));
@@ -1374,8 +1379,16 @@ static sim_esc_t *fit_blheli(uint8_t motor, const bluejay_chip_t *chip, const ch
 
 typedef enum { STARTS_BOOTLOADER, STARTS_OLD, STARTS_NEW, STARTS_BROKEN } blheli_start_t;
 
-/* Follows the instructions the chip runs when it gets power. An application only
- * needs its code: it replaces missing settings by its defaults. */
+/* An application replaces settings without a signature by its defaults, but would use
+ * whatever else is in settings that have one. */
+static bool blheli_settings_usable(const sim_esc_t *esc, const uint8_t *firmware) {
+    size_t settings = settings_address(esc->chip);
+    const uint8_t signature[] = {0x55, 0xAA};
+    return memcmp(&esc->code[settings + 0x0D], signature, sizeof(signature)) != 0 ||
+           memcmp(&esc->code[settings], &firmware[settings], BLUEJAY_SETTINGS_SIZE) == 0;
+}
+
+/* Follows the instructions the chip runs when it gets power. */
 static blheli_start_t blheli_start(const sim_esc_t *esc) {
     uint32_t at = 0;
     for (unsigned steps = 0; steps < 0x10000u; ++steps) {
@@ -1395,9 +1408,10 @@ static blheli_start_t blheli_start(const sim_esc_t *esc) {
     }
     size_t size = settings_address(esc->chip);
     if (memcmp(esc->code, blheli_image, size) == 0) {
-        return STARTS_NEW;
+        return blheli_settings_usable(esc, blheli_image) ? STARTS_NEW : STARTS_BROKEN;
     }
-    return memcmp(esc->code, blheli_old, size) == 0 ? STARTS_OLD : STARTS_BROKEN;
+    bool old = memcmp(esc->code, blheli_old, size) == 0;
+    return old && blheli_settings_usable(esc, blheli_old) ? STARTS_OLD : STARTS_BROKEN;
 }
 
 static bool blheli_done(const sim_esc_t *esc) {
@@ -1573,25 +1587,50 @@ static void test_bluejay_survives_power_cuts(void) {
     }
 }
 
+/* The retry can also bring another image, when the user corrects a wrong choice. */
 static void test_bluejay_survives_a_second_power_cut(void) {
     static sim_esc_t interrupted;
-    make_blheli_image(blheli_image, bb21, 0x22, "#T_H_05#");
-    uint32_t steps = count_blheli_steps(bb21);
-    const uint32_t first_cuts[] = {0, 3, 7, 9, 13, 16, 60, steps - 13, steps - 11, steps - 1};
-    for (size_t f = 0; f < sizeof(first_cuts) / sizeof(first_cuts[0]); ++f) {
-        esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
-        bool modified = false;
-        unsigned unlucky = 0;
-        reset_bench(full_bank);
-        sim_esc_t *esc = fit_blheli(0, bb21, "#T_H_05#");
-        esc->steps_to_cut = first_cuts[f];
-        assert(!flash_blheli(bb21, 1u << 0, &error, &modified) && esc->dead);
-        if (!esc->unlucky) {
+    const bluejay_chip_t *const both[] = {bb21, bb51};
+    for (size_t c = 0; c < 2; ++c) {
+        const bluejay_chip_t *chip = both[c];
+        make_blheli_image(blheli_image, chip, 0x22, "#T_H_05#");
+        uint32_t steps = count_blheli_steps(chip);
+        const uint32_t first_cuts[] = {0, 3, 7, 9, 13, 16, 60, steps - 20, steps - 16, steps - 1};
+        for (size_t f = 0; f < sizeof(first_cuts) / sizeof(first_cuts[0]); ++f) {
+            esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
+            bool modified = false;
+            unsigned unlucky = 0;
+            make_blheli_image(blheli_image, chip, 0x22, "#T_H_05#");
+            reset_bench(full_bank);
+            sim_esc_t *esc = fit_blheli(0, chip, "#T_H_05#");
+            esc->steps_to_cut = first_cuts[f];
+            assert(!flash_blheli(chip, 1u << 0, &error, &modified) && esc->dead);
+            if (esc->unlucky) {
+                continue;
+            }
             interrupted = *esc;
-            cut_blheli_throughout(bb21, &interrupted, steps, &unlucky);
+            if (f % 2 == 1) {
+                /* What runs until the new image is complete is the first one. */
+                if (blheli_start(esc) == STARTS_NEW) {
+                    memcpy(blheli_old, blheli_image, chip->image_size);
+                }
+                make_blheli_image(blheli_image, chip, 0x33, "#T_H_05#");
+            }
+            cut_blheli_throughout(chip, &interrupted, steps, &unlucky);
             assert(unlucky <= 5);
         }
     }
+}
+
+/* An older chip that we have no firmware for still has to return to its own. */
+static void test_unsupported_blheli_esc_is_started_again(void) {
+    reset_bench(full_bank);
+    sim_esc_t *esc = fit_blheli(0, bb21, "#A_L_05#");
+    esc->signature = 0xB1;
+    esc_bank_scan();
+    assert(reported[0].state == ESC_STATE_UNSUPPORTED);
+    esc_bank_run_all(UINT8_MAX);
+    assert(esc->running && esc->writes == 0);
 }
 
 static void test_scan_reports_every_esc(void) {
@@ -1654,8 +1693,10 @@ static void test_board_chosen_by_hand_is_flashed(void) {
 
 /* The user chose for the ESC they saw, not for one that takes its place. */
 static void test_choice_does_not_carry_over_to_another_esc(void) {
-    const char *names[][2] = {{"", "OTHER_BOARD_F421"}, {"OTHER_BOARD_F421", ""}};
-    for (size_t n = 0; n < 2; ++n) {
+    const char *names[][2] = {{"", "OTHER_BOARD_F421"},
+                              {"OTHER_BOARD_F421", ""},
+                              {"OTHER_BOARD_F421", "THIRD_BOARD_F421"}};
+    for (size_t n = 0; n < 3; ++n) {
         reset_bench(full_bank);
         store_name(4, names[n][0]);
         esc_bank_scan();
@@ -1727,6 +1768,7 @@ int main(void) {
     test_bluejay_recovers_from_line_errors();
     test_bluejay_survives_power_cuts();
     test_bluejay_survives_a_second_power_cut();
+    test_unsupported_blheli_esc_is_started_again();
     puts("ESC bootloader tests passed");
     return 0;
 }

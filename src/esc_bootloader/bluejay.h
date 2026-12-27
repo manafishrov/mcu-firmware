@@ -7,8 +7,11 @@
 
 #define BLUEJAY_TAG_SIZE 16u
 
-// Recognizes the BLHeli bootloader, which Bluejay and BLHeli_S share, by its reply
-// and reads which board it is on.
+// Returns whether the reply comes from a BLHeli bootloader, on any chip.
+bool bluejay_is_blheli(const uint8_t *info);
+
+// Recognizes the BLHeli bootloader, which Bluejay and BLHeli_S share, on the chips
+// that Bluejay supports, and reads which board it is on.
 bool bluejay_identify(uint8_t motor, const uint8_t *info, esc_identity_t *esc);
 
 // Reads the board name out of a layout tag such as "#A_H_05#".

@@ -16,7 +16,7 @@
 #define ESC_CONNECT_INTERVAL_MS 70u
 
 // Which bootloader last answered on each line, to start its application.
-static esc_engine_t engines[NUM_MOTORS];
+static bool is_blheli[NUM_MOTORS];
 
 // What the last scan found, which is what the user saw when they named a board.
 static esc_identity_t scanned[NUM_MOTORS];
@@ -42,6 +42,7 @@ static void identify(uint8_t motor, esc_identity_t *esc) {
         }
         sleep_ms(ESC_CONNECT_INTERVAL_MS);
     }
+    is_blheli[motor] = bluejay_is_blheli(info);
     if (!bluejay_identify(motor, info, esc) && !am32_identify(motor, info, esc)) {
         log_warnf("ESC %u bootloader is not supported; device info "
                   "%02X %02X %02X %02X %02X %02X %02X %02X %02X",
@@ -49,7 +50,6 @@ static void identify(uint8_t motor, esc_identity_t *esc) {
                   info[7], info[8]);
         esc->state = ESC_STATE_UNSUPPORTED;
     }
-    engines[motor] = esc->engine;
 }
 
 void esc_bank_scan(void) {
@@ -63,7 +63,7 @@ void esc_bank_scan(void) {
 void esc_bank_run_all(uint8_t except_motor) {
     for (uint8_t motor = 0; motor < NUM_MOTORS; ++motor) {
         if (motor != except_motor) {
-            wire_run(motor, engines[motor] == ESC_ENGINE_BLUEJAY);
+            wire_run(motor, is_blheli[motor]);
         }
     }
 }
