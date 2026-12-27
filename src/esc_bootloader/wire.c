@@ -412,36 +412,37 @@ bool wire_read(uint8_t motor, uint16_t address, uint8_t *data, uint16_t length) 
 }
 
 // One line per failed attempt, logged after the bit timing has finished.
-static void log_write_failure(uint8_t motor, uint16_t address, uint8_t attempt, const char *step,
-                              wire_reply_t reply) {
+static void log_write_failure(uint8_t motor, const wire_write_t *write, uint8_t attempt,
+                              const char *step, wire_reply_t reply) {
     unsigned esc = motor + 1u;
     unsigned number = attempt + 1u;
-    unsigned at = address;
+    unsigned at = write->address;
+    unsigned attempts = write->attempts;
     unsigned index = reply.index;
     switch (reply.result) {
     case WIRE_REPLY_NO_START:
         log_warnf("ESC %u address %04X attempt %u/%u: %s got no reply (no start bit) at byte %u",
-                  esc, at, number, WIRE_PROGRAM_ATTEMPTS, step, index);
+                  esc, at, number, attempts, step, index);
         break;
     case WIRE_REPLY_FRAMING:
         log_warnf("ESC %u address %04X attempt %u/%u: %s framing error (start/stop bit) at byte %u",
-                  esc, at, number, WIRE_PROGRAM_ATTEMPTS, step, index);
+                  esc, at, number, attempts, step, index);
         break;
     case WIRE_REPLY_TOO_SLOW:
         log_warnf("ESC %u address %04X attempt %u/%u: %s reply too slow (deadline) at byte %u", esc,
-                  at, number, WIRE_PROGRAM_ATTEMPTS, step, index);
+                  at, number, attempts, step, index);
         break;
     case WIRE_REPLY_NOT_ACK:
         log_warnf("ESC %u address %04X attempt %u/%u: %s replied 0x%02X, not ACK 0x30", esc, at,
-                  number, WIRE_PROGRAM_ATTEMPTS, step, reply.byte);
+                  number, attempts, step, reply.byte);
         break;
     case WIRE_REPLY_BAD_CRC:
         log_warnf("ESC %u address %04X attempt %u/%u: %s read-back CRC mismatch", esc, at, number,
-                  WIRE_PROGRAM_ATTEMPTS, step);
+                  attempts, step);
         break;
     case WIRE_REPLY_MISMATCH:
         log_warnf("ESC %u address %04X attempt %u/%u: %s read-back differs at byte %u (0x%02X)",
-                  esc, at, number, WIRE_PROGRAM_ATTEMPTS, step, index, reply.byte);
+                  esc, at, number, attempts, step, index, reply.byte);
         break;
     case WIRE_REPLY_OK:
         break;
@@ -450,7 +451,7 @@ static void log_write_failure(uint8_t motor, uint16_t address, uint8_t attempt, 
 
 bool wire_write(uint8_t motor, const wire_write_t *write, esc_firmware_update_error_t *error) {
     uint pin = motor_pins[motor];
-    for (uint8_t attempt = 0; attempt < WIRE_PROGRAM_ATTEMPTS; ++attempt) {
+    for (uint8_t attempt = 0; attempt < write->attempts; ++attempt) {
         const char *step = "set_address";
         wire_reply_t reply = set_address(pin, write->address);
         if (reply.result == WIRE_REPLY_OK) {
@@ -462,11 +463,15 @@ bool wire_write(uint8_t motor, const wire_write_t *write, esc_firmware_update_er
             step = "erase";
             reply = change_flash(pin, WIRE_COMMAND_ERASE_FLASH);
         }
-        if (reply.result == WIRE_REPLY_OK) {
+        bool programmed = false;
+        if (reply.result == WIRE_REPLY_OK && !write->leave_erased) {
             step = "program";
             reply = change_flash(pin, WIRE_COMMAND_PROGRAM_FLASH);
+            // Without an answer the flash may still have been written. Read it before
+            // writing again, which not every chip allows.
+            programmed = reply.result != WIRE_REPLY_NOT_ACK;
         }
-        bool verifying = reply.result == WIRE_REPLY_OK;
+        bool verifying = programmed || reply.result == WIRE_REPLY_OK;
         if (verifying) {
             step = "verify set_address";
             reply = set_address(pin, write->address);
@@ -479,7 +484,7 @@ bool wire_write(uint8_t motor, const wire_write_t *write, esc_firmware_update_er
             return true;
         }
         *error = verifying ? ESC_FIRMWARE_UPDATE_ERROR_VERIFY : ESC_FIRMWARE_UPDATE_ERROR_PROGRAM;
-        log_write_failure(motor, write->address, attempt, step, reply);
+        log_write_failure(motor, write, attempt, step, reply);
     }
     return false;
 }

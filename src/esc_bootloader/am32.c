@@ -113,6 +113,7 @@ static bool write_application(uint8_t motor, uint16_t address, const uint8_t *da
         .address = address,
         .data = data,
         .length = WIRE_CHUNK_SIZE,
+        .attempts = WIRE_PROGRAM_ATTEMPTS,
         .resend_payload = true,
         .ignored_index = WIRE_VERIFY_ALL,
     };
@@ -125,6 +126,7 @@ static bool write_settings(uint8_t motor, uint16_t address, const uint8_t *setti
         .address = address,
         .data = settings,
         .length = AM32_SETTINGS_SIZE,
+        .attempts = WIRE_PROGRAM_ATTEMPTS,
         .resend_payload = true,
         .ignored_index = AM32_SETTINGS_BOOTLOADER_VERSION,
     };

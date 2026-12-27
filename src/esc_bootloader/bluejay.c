@@ -8,32 +8,60 @@
 #include <string.h>
 
 #define BLUEJAY_SIGNATURE_HIGH 0xE8u
-#define BLUEJAY_TAG_FROM_END 0x1C0u
+#define BLUEJAY_SETTINGS_SIZE 0x200u
+#define BLUEJAY_TAG_OFFSET 0x40u // in the settings page
 #define BLUEJAY_LJMP 0x02u
-#define BLUEJAY_NOP 0x00u    // NOP
-#define BLUEJAY_ERASED 0xFFu // MOV R7, A
+#define BLUEJAY_ERASED 0xFFu // also an instruction that does nothing here
 #define BLUEJAY_JUMP_SIZE 3u
+#define BLUEJAY_PAGE_ATTEMPTS 3u
 
-// The chip always starts at address 0, so only the application can hand over to the
-// bootloader, and an ESC with half an application would be lost. While it is
-// flashed, the jump at address 0 therefore leads to the last three bytes before the
-// bootloader, which do nothing, and on into the bootloader. That address differs
-// from the application's only in bits that are 1 instead of 0. Flash bits can be
-// cleared without an erase, so writing one byte at the end switches to the finished
-// application, with nothing in between.
+// The chip always starts at address 0, and only the application can hand over to the
+// bootloader, so an ESC with half an application would be lost. Every image starts
+// with a jump to its last three bytes of code, the entry, which jump on to the
+// program. The settings page follows directly after the entry.
+//
+// While an ESC is flashed, its settings page therefore starts with a jump to the
+// bootloader, and the entry stays erased. The chip then runs through the erased entry
+// into that jump. The entry is written once everything else is verified. No byte is
+// written twice without an erase, which these chips do not allow. What remains is a
+// power cut during the erase of the entry or the first page, about 5 ms each.
 typedef struct {
     uint8_t signature; // low byte
     uint16_t image_size;
     uint16_t page_size;
     uint16_t bootloader;
-    uint8_t start[BLUEJAY_JUMP_SIZE]; // jump at address 0 of every image
-    uint8_t held_high;                // high byte of the jump while flashing
 } bluejay_chip_t;
 
 static const bluejay_chip_t chips[] = {
-    {0xB2, 0x1C00, 512, 0x1C00, {BLUEJAY_LJMP, 0x19, 0xFD}, 0x1B},  // EFM8BB21
-    {0xB5, 0x3200, 2048, 0xF000, {BLUEJAY_LJMP, 0x2F, 0xFD}, 0xEF}, // EFM8BB51
+    {0xB2, 0x1C00, 512, 0x1C00},  // EFM8BB21
+    {0xB5, 0x3200, 2048, 0xF000}, // EFM8BB51
 };
+
+static uint16_t settings_address(const bluejay_chip_t *chip) {
+    return chip->image_size - BLUEJAY_SETTINGS_SIZE;
+}
+
+static uint16_t entry_address(const bluejay_chip_t *chip) {
+    return settings_address(chip) - BLUEJAY_JUMP_SIZE;
+}
+
+static uint16_t entry_page(const bluejay_chip_t *chip) {
+    return settings_address(chip) - chip->page_size;
+}
+
+static void make_jump(uint16_t target, uint8_t jump[BLUEJAY_JUMP_SIZE]) {
+    jump[0] = BLUEJAY_LJMP;
+    jump[1] = (uint8_t)(target >> 8);
+    jump[2] = (uint8_t)target;
+}
+
+static bool has_jump(uint8_t motor, uint16_t address, uint16_t target) {
+    uint8_t stored[BLUEJAY_JUMP_SIZE];
+    uint8_t jump[BLUEJAY_JUMP_SIZE];
+    make_jump(target, jump);
+    return wire_read(motor, address, stored, sizeof(stored)) &&
+           memcmp(stored, jump, sizeof(jump)) == 0;
+}
 
 static const bluejay_chip_t *find_chip(uint8_t signature) {
     for (size_t i = 0; i < sizeof(chips) / sizeof(chips[0]); ++i) {
@@ -69,13 +97,11 @@ bool bluejay_identify(uint8_t motor, const uint8_t *info, esc_identity_t *esc) {
     esc->engine = ESC_ENGINE_BLUEJAY;
     esc->chip = info[5];
     esc->state = ESC_STATE_UNNAMED;
-    uint8_t start[BLUEJAY_JUMP_SIZE];
     uint8_t tag[BLUEJAY_TAG_SIZE];
-    if (!wire_read(motor, 0, start, sizeof(start)) ||
-        !wire_read(motor, (uint16_t)(chip->image_size - BLUEJAY_TAG_FROM_END), tag, sizeof(tag))) {
+    if (!wire_read(motor, settings_address(chip) + BLUEJAY_TAG_OFFSET, tag, sizeof(tag))) {
         return true;
     }
-    esc->interrupted = memcmp(start, chip->start, sizeof(start)) != 0;
+    esc->interrupted = has_jump(motor, settings_address(chip), chip->bootloader);
     if (bluejay_read_tag(tag, esc->name)) {
         esc->state = ESC_STATE_IDENTIFIED;
     }
@@ -85,33 +111,21 @@ bool bluejay_identify(uint8_t motor, const uint8_t *info, esc_identity_t *esc) {
 const uint8_t *bluejay_image_tag(const uint8_t *image, uint16_t image_size) {
     for (size_t i = 0; i < sizeof(chips) / sizeof(chips[0]); ++i) {
         if (chips[i].image_size == image_size) {
-            return &image[image_size - BLUEJAY_TAG_FROM_END];
+            return &image[settings_address(&chips[i]) + BLUEJAY_TAG_OFFSET];
         }
     }
     return NULL;
 }
 
-static bool write_flash(uint8_t motor, uint16_t address, const uint8_t *data, uint16_t length,
-                        bool erase, esc_firmware_update_error_t *error) {
-    const wire_write_t write = {
-        .address = address,
-        .data = data,
-        .length = length,
-        .erase = erase,
-        .ignored_index = WIRE_VERIFY_ALL,
-    };
-    return wire_write(motor, &write, error);
-}
-
-// Confirms by reading that the jump used while flashing ends in the bootloader.
-static bool leads_to_bootloader(uint8_t motor, const bluejay_chip_t *chip) {
-    uint8_t landing[BLUEJAY_JUMP_SIZE];
-    uint16_t address = (uint16_t)((uint16_t)(chip->held_high << 8) | chip->start[2]);
-    if (!wire_read(motor, address, landing, sizeof(landing))) {
+// Returns whether an image is laid out as described above.
+static bool image_is_expected(const bluejay_chip_t *chip, const uint8_t *image) {
+    uint8_t start[BLUEJAY_JUMP_SIZE];
+    make_jump(entry_address(chip), start);
+    if (memcmp(image, start, sizeof(start)) != 0 || image[entry_address(chip)] != BLUEJAY_LJMP) {
         return false;
     }
-    for (size_t i = 0; i < sizeof(landing); ++i) {
-        if (landing[i] != BLUEJAY_NOP && landing[i] != BLUEJAY_ERASED) {
+    for (uint16_t at = entry_page(chip); at < entry_address(chip); ++at) {
+        if (image[at] != BLUEJAY_ERASED) {
             return false;
         }
     }
@@ -121,11 +135,14 @@ static bool leads_to_bootloader(uint8_t motor, const bluejay_chip_t *chip) {
 bool bluejay_fits(uint8_t motor, const esc_identity_t *esc, const uint8_t *image,
                   uint16_t image_size) {
     const bluejay_chip_t *chip = find_chip(esc->chip);
-    if (chip == NULL || image_size != chip->image_size ||
-        memcmp(image, chip->start, sizeof(chip->start)) != 0) {
+    if (chip == NULL || image_size != chip->image_size || !image_is_expected(chip, image)) {
         return false;
     }
-    if (!leads_to_bootloader(motor, chip)) {
+    // Other firmware may start in another way. An interrupted flash may have left the
+    // first page erased, but only after both jumps to the bootloader were in place.
+    if (!has_jump(motor, 0, entry_address(chip)) &&
+        !(has_jump(motor, settings_address(chip), chip->bootloader) &&
+          has_jump(motor, chip->page_size, chip->bootloader))) {
         log_warnf("ESC %u has no safe way back to its bootloader, so it is not flashed",
                   motor + 1u);
         return false;
@@ -133,71 +150,84 @@ bool bluejay_fits(uint8_t motor, const esc_identity_t *esc, const uint8_t *image
     return true;
 }
 
-// Returns whether an interrupted flash of the same image already holds the ESC. The
-// rest of its first page may still be erased.
-static bool is_held(uint8_t motor, const bluejay_chip_t *chip, const uint8_t *image) {
-    for (uint16_t offset = 0; offset < chip->page_size; offset += WIRE_CHUNK_SIZE) {
-        uint8_t stored[WIRE_CHUNK_SIZE];
-        if (!wire_read(motor, offset, stored, sizeof(stored))) {
+// Erases the page that contains address, and writes data unless it is NULL.
+static bool replace_page(uint8_t motor, uint16_t address, const uint8_t *data, uint16_t length,
+                         esc_firmware_update_error_t *error) {
+    static const uint8_t erased[BLUEJAY_JUMP_SIZE] = {BLUEJAY_ERASED, BLUEJAY_ERASED,
+                                                      BLUEJAY_ERASED};
+    wire_write_t write = {
+        .attempts = 1,
+        .leave_erased = data == NULL,
+        .ignored_index = WIRE_VERIFY_ALL,
+    };
+    for (uint8_t attempt = 0; attempt < BLUEJAY_PAGE_ATTEMPTS; ++attempt) {
+        bool written = true;
+        for (uint16_t offset = 0; written && offset < length; offset += write.length) {
+            uint16_t left = length - offset;
+            write.address = address + offset;
+            write.data = data == NULL ? erased : &data[offset];
+            write.length = left < WIRE_CHUNK_SIZE ? left : WIRE_CHUNK_SIZE;
+            write.erase = offset == 0;
+            written = wire_write(motor, &write, error);
+        }
+        if (written) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Makes the ESC start in its bootloader until its entry is written.
+static bool hold_motor(uint8_t motor, const bluejay_chip_t *chip, const uint8_t *image,
+                       esc_firmware_update_error_t *error) {
+    uint16_t settings = settings_address(chip);
+    // Both jumps may be what brings the ESC back already, so never erase them here.
+    if (!has_jump(motor, settings, chip->bootloader)) {
+        // The old application still works without settings, and uses its defaults.
+        uint8_t page[WIRE_CHUNK_SIZE];
+        memset(page, BLUEJAY_ERASED, sizeof(page));
+        make_jump(chip->bootloader, page);
+        memcpy(&page[BLUEJAY_TAG_OFFSET], &image[settings + BLUEJAY_TAG_OFFSET], BLUEJAY_TAG_SIZE);
+        if (!replace_page(motor, settings, page, sizeof(page), error)) {
             return false;
         }
-        for (uint16_t i = 0; i < WIRE_CHUNK_SIZE; ++i) {
-            uint16_t at = offset + i;
-            uint8_t wanted = at == 1 ? chip->held_high : image[at];
-            if (stored[i] != wanted && (at < BLUEJAY_JUMP_SIZE || stored[i] != BLUEJAY_ERASED)) {
-                return false;
-            }
-        }
+    }
+    if (!replace_page(motor, entry_address(chip), NULL, BLUEJAY_JUMP_SIZE, error)) {
+        return false;
+    }
+    // While the first page is erased, the chip runs through it into the second.
+    if (!has_jump(motor, chip->page_size, chip->bootloader)) {
+        uint8_t jump[BLUEJAY_JUMP_SIZE];
+        make_jump(chip->bootloader, jump);
+        return replace_page(motor, chip->page_size, jump, sizeof(jump), error);
     }
     return true;
 }
 
-// Makes the ESC start in its bootloader until release_motor. Until the first page is
-// replaced, which takes about 20 ms, losing power can leave an ESC that needs a
-// programmer. A retry therefore never erases a first page that is already right.
-static bool hold_motor(uint8_t motor, const bluejay_chip_t *chip, const uint8_t *image,
-                       esc_firmware_update_error_t *error, bool *modified) {
-    const uint8_t jump[BLUEJAY_JUMP_SIZE] = {BLUEJAY_LJMP, (uint8_t)(chip->bootloader >> 8),
-                                             (uint8_t)chip->bootloader};
-    uint8_t second_page[BLUEJAY_JUMP_SIZE];
-    uint8_t first[WIRE_CHUNK_SIZE];
-    memcpy(first, image, sizeof(first));
-    first[1] = chip->held_high;
-    if (is_held(motor, chip, image)) {
-        *modified = true;
-        return write_flash(motor, 0, first, sizeof(first), false, error);
-    }
-    // The chip runs through an erased first page, to this jump.
-    if (!wire_read(motor, chip->page_size, second_page, sizeof(second_page)) ||
-        memcmp(second_page, jump, sizeof(jump)) != 0) {
-        *modified = true;
-        if (!write_flash(motor, chip->page_size, jump, sizeof(jump), true, error)) {
-            return false;
-        }
-    }
-    *modified = true;
-    return write_flash(motor, 0, first, sizeof(first), true, error);
-}
-
-static bool release_motor(uint8_t motor, const bluejay_chip_t *chip,
-                          esc_firmware_update_error_t *error) {
-    return write_flash(motor, 1, &chip->start[1], 1, false, error);
+static void report_progress(uint8_t motor, uint16_t written) {
+    esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_BEGIN, motor,
+                                    ESC_FIRMWARE_UPDATE_ERROR_NONE, written);
 }
 
 bool bluejay_flash(uint8_t motor, const esc_identity_t *esc, const uint8_t *image,
                    uint16_t image_size, esc_firmware_update_error_t *error, bool *modified) {
     const bluejay_chip_t *chip = find_chip(esc->chip);
-    if (!hold_motor(motor, chip, image, error, modified)) {
+    *modified = true;
+    if (!hold_motor(motor, chip, image, error)) {
         return false;
     }
-    for (uint16_t offset = WIRE_CHUNK_SIZE; offset < image_size; offset += WIRE_CHUNK_SIZE) {
-        if (!write_flash(motor, offset, &image[offset], WIRE_CHUNK_SIZE,
-                         offset % chip->page_size == 0, error)) {
+    for (uint16_t page = 0; page < entry_page(chip); page += chip->page_size) {
+        if (!replace_page(motor, page, &image[page], chip->page_size, error)) {
             return false;
         }
-        esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_MOTOR_BEGIN, motor,
-                                        ESC_FIRMWARE_UPDATE_ERROR_NONE,
-                                        (uint32_t)offset + WIRE_CHUNK_SIZE);
+        report_progress(motor, page + chip->page_size);
     }
-    return release_motor(motor, chip, error);
+    uint16_t entry = entry_address(chip);
+    uint16_t settings = settings_address(chip);
+    if (!replace_page(motor, entry, &image[entry], BLUEJAY_JUMP_SIZE, error) ||
+        !replace_page(motor, settings, &image[settings], BLUEJAY_SETTINGS_SIZE, error)) {
+        return false;
+    }
+    report_progress(motor, image_size);
+    return true;
 }

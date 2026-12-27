@@ -18,7 +18,9 @@ typedef struct {
     uint16_t address;
     const uint8_t *data;
     uint16_t length;
+    uint8_t attempts;       // More than 1 only if the bytes can be written over.
     bool erase;             // Erase the page first. The AM32 bootloader does so by itself.
+    bool leave_erased;      // Do not write data, which is then what erased flash reads.
     bool resend_payload;    // After a damaged payload the bootloader waits for another one.
     uint16_t ignored_index; // A byte the ESC changes itself, or WIRE_VERIFY_ALL.
 } wire_write_t;

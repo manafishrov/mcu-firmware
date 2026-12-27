@@ -18,6 +18,9 @@
 // Which bootloader last answered on each line, to start its application.
 static esc_engine_t engines[NUM_MOTORS];
 
+// What the last scan found, which is what the user saw when they named a board.
+static esc_identity_t scanned[NUM_MOTORS];
+
 // Both kinds of application return to their bootloader when DShot stops: AM32 resets
 // after two seconds, Bluejay sooner. The bootloader then waits indefinitely while the
 // line remains idle high, so all eight can be entered together.
@@ -52,9 +55,8 @@ static void identify(uint8_t motor, esc_identity_t *esc) {
 void esc_bank_scan(void) {
     enter_bootloaders();
     for (uint8_t motor = 0; motor < NUM_MOTORS; ++motor) {
-        esc_identity_t esc;
-        identify(motor, &esc);
-        esc_firmware_update_send_esc(motor, &esc);
+        identify(motor, &scanned[motor]);
+        esc_firmware_update_send_esc(motor, &scanned[motor]);
     }
 }
 
@@ -68,6 +70,12 @@ void esc_bank_run_all(uint8_t except_motor) {
 
 static bool is_wanted_board(uint8_t motor, const esc_job_t *job, const esc_identity_t *esc) {
     if (job->chosen_by_hand) {
+        const esc_identity_t *seen = &scanned[motor];
+        if (esc->state != seen->state || esc->chip != seen->chip ||
+            strcmp(esc->name, seen->name) != 0) {
+            log_warnf("ESC %u is not the one that was found before", motor + 1u);
+            return false;
+        }
         log_warnf("ESC %u is flashed as a board that was chosen by hand", motor + 1u);
         return true;
     }
