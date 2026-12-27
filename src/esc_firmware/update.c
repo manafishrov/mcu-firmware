@@ -5,12 +5,9 @@
 #include <stdint.h>
 #include <string.h>
 
-#define ESC_FIRMWARE_SRAM_START 0x20000000u
-#define ESC_FIRMWARE_SRAM_END 0x20010000u
-#define ESC_FIRMWARE_FILE_NAME_SIZE 32
-
-static const char expected_file_name[] = "SKYSTARS_AM60_V2_F421";
-static uint8_t image_buffer[ESC_FIRMWARE_IMAGE_SIZE];
+static uint8_t image_buffer[ESC_FIRMWARE_MAX_IMAGE_SIZE];
+static uint8_t target;
+static uint8_t motor_mask;
 static uint16_t expected_size;
 static uint16_t received_size;
 static uint32_t expected_crc32;
@@ -39,6 +36,8 @@ static void write_le32(uint8_t *data, uint32_t value) {
 }
 
 void esc_firmware_update_reset(void) {
+    target = 0;
+    motor_mask = 0;
     expected_size = 0;
     received_size = 0;
     expected_crc32 = 0;
@@ -85,6 +84,17 @@ bool esc_firmware_update_parse_control(const uint8_t *packet,
         *error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
         return true;
     }
+    if (*command == ESC_FIRMWARE_UPDATE_COMMAND_SCAN ||
+        *command == ESC_FIRMWARE_UPDATE_COMMAND_RECOVER_SCAN) {
+        if (receiving) {
+            *error = ESC_FIRMWARE_UPDATE_ERROR_BAD_SEQUENCE;
+            return false;
+        }
+        esc_firmware_update_reset();
+        transaction_id = request_transaction_id;
+        *error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
+        return true;
+    }
     if (*command != ESC_FIRMWARE_UPDATE_COMMAND_BEGIN &&
         *command != ESC_FIRMWARE_UPDATE_COMMAND_RECOVER_BEGIN) {
         *error = ESC_FIRMWARE_UPDATE_ERROR_BAD_PACKET;
@@ -93,21 +103,26 @@ bool esc_firmware_update_parse_control(const uint8_t *packet,
 
     uint16_t size = read_le16(&packet[3]);
     uint32_t crc32 = read_le32(&packet[5]);
-    if (packet[9] != ESC_FIRMWARE_TARGET_F421_PB4_32K || packet[10] != 0 ||
-        size != ESC_FIRMWARE_IMAGE_SIZE) {
+    uint8_t engine = packet[9] & (uint8_t)~ESC_FIRMWARE_CHOSEN_BY_HAND;
+    // Whether the size fits the ESC's chip is checked before anything is written.
+    if ((engine != ESC_ENGINE_AM32 && engine != ESC_ENGINE_BLUEJAY) || packet[10] == 0 ||
+        size == 0 || size > ESC_FIRMWARE_MAX_IMAGE_SIZE ||
+        size % ESC_FIRMWARE_IMAGE_SIZE_STEP != 0) {
         *error = ESC_FIRMWARE_UPDATE_ERROR_INVALID_IMAGE;
         return false;
     }
 
     bool duplicate_begin =
         receiving && request_transaction_id == transaction_id && size == expected_size &&
-        crc32 == expected_crc32 &&
+        crc32 == expected_crc32 && packet[9] == target && packet[10] == motor_mask &&
         recovery_requested == (*command == ESC_FIRMWARE_UPDATE_COMMAND_RECOVER_BEGIN);
     if (duplicate_begin) {
         *error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
         return true;
     }
 
+    target = packet[9];
+    motor_mask = packet[10];
     expected_size = size;
     received_size = 0;
     expected_crc32 = crc32;
@@ -186,7 +201,7 @@ uint32_t esc_firmware_update_crc32(const uint8_t *data, size_t length) {
 }
 
 bool esc_firmware_update_validate_image(esc_firmware_update_error_t *error) {
-    if (!receiving || received_size != ESC_FIRMWARE_IMAGE_SIZE) {
+    if (!receiving || received_size != expected_size) {
         *error = ESC_FIRMWARE_UPDATE_ERROR_BAD_SEQUENCE;
         return false;
     }
@@ -194,19 +209,6 @@ bool esc_firmware_update_validate_image(esc_firmware_update_error_t *error) {
         *error = ESC_FIRMWARE_UPDATE_ERROR_IMAGE_CRC;
         return false;
     }
-
-    uint32_t stack_pointer = read_le32(image_buffer);
-    uint32_t reset_handler = read_le32(&image_buffer[4]);
-    size_t file_name_offset = ESC_FIRMWARE_IMAGE_SIZE - ESC_FIRMWARE_FILE_NAME_SIZE;
-    if (stack_pointer < ESC_FIRMWARE_SRAM_START || stack_pointer > ESC_FIRMWARE_SRAM_END ||
-        reset_handler < ESC_FIRMWARE_APPLICATION_ADDRESS ||
-        reset_handler >= ESC_FIRMWARE_EEPROM_ADDRESS || (reset_handler & 1u) == 0 ||
-        memcmp(&image_buffer[file_name_offset], expected_file_name,
-               sizeof(expected_file_name) - 1) != 0) {
-        *error = ESC_FIRMWARE_UPDATE_ERROR_INVALID_IMAGE;
-        return false;
-    }
-
     *error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
     return true;
 }
@@ -217,6 +219,18 @@ const uint8_t *esc_firmware_update_image(void) {
 
 uint16_t esc_firmware_update_image_size(void) {
     return expected_size;
+}
+
+esc_engine_t esc_firmware_update_engine(void) {
+    return (esc_engine_t)(target & (uint8_t)~ESC_FIRMWARE_CHOSEN_BY_HAND);
+}
+
+bool esc_firmware_update_chosen_by_hand(void) {
+    return (target & ESC_FIRMWARE_CHOSEN_BY_HAND) != 0;
+}
+
+uint8_t esc_firmware_update_motor_mask(void) {
+    return motor_mask;
 }
 
 uint16_t esc_firmware_update_received_size(void) {
@@ -253,5 +267,21 @@ void esc_firmware_update_send_status(esc_firmware_update_status_t status, uint8_
     packet[10] = (uint8_t)(last_sequence >> 8);
     packet[ESC_FIRMWARE_USB_STATUS_PACKET_SIZE - 1] =
         usb_calculate_checksum(packet, ESC_FIRMWARE_USB_STATUS_PACKET_SIZE - 1);
+    (void)usb_tx_packet(packet, sizeof(packet), true);
+}
+
+void esc_firmware_update_send_esc(uint8_t motor, const esc_identity_t *esc) {
+    uint8_t packet[ESC_FIRMWARE_USB_ESC_PACKET_SIZE] = {
+        ESC_FIRMWARE_USB_ESC_START_BYTE,
+        transaction_id,
+        motor,
+        (uint8_t)esc->state,
+        (uint8_t)esc->engine,
+        esc->chip,
+        esc->interrupted ? 1u : 0u,
+    };
+    memcpy(&packet[7], esc->name, ESC_FIRMWARE_BOARD_NAME_SIZE);
+    packet[ESC_FIRMWARE_USB_ESC_PACKET_SIZE - 1] =
+        usb_calculate_checksum(packet, ESC_FIRMWARE_USB_ESC_PACKET_SIZE - 1);
     (void)usb_tx_packet(packet, sizeof(packet), true);
 }
