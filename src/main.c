@@ -551,6 +551,8 @@ static bool esc_firmware_commit_is_safe(bool recovery_transaction,
 }
 
 static void stop_motors_for_esc_bootloaders(bool was_recovery) {
+    // Scanning and flashing block for seconds to minutes.
+    control_runtime_suspend();
     // Discard telemetry accumulated while USB output was suspended so it
     // cannot delay bootloader progress statuses after COMMIT.
     if (dshot_initialized) {

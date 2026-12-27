@@ -95,8 +95,9 @@ typedef struct {
     /* BLHeli bootloader only */
     const bluejay_chip_t *chip;
     bool connected;
-    uint8_t signature; /* reported, if not that of the chip */
-    bool unlucky;      /* lost power in a moment nothing can protect */
+    uint8_t signature;   /* reported, if not that of the chip */
+    uint16_t unreadable; /* address whose reads fail, or 0 */
+    bool unlucky;        /* lost power in a moment nothing can protect */
     uint8_t code[BLHELI_FLASH_SIZE];
     bool written[BLHELI_FLASH_SIZE]; /* since the last erase of its page */
     uint8_t received[WIRE_CHUNK_SIZE + 2];
@@ -455,6 +456,9 @@ static void blheli_packet(sim_esc_t *esc) {
             response[i] = esc->code[esc->address + i];
         }
         append_crc(response, length);
+        if (esc->unreadable != 0 && esc->address == esc->unreadable) {
+            response[length] ^= 0xFFu;
+        }
         response[length + 2] = WIRE_ACK;
         blheli_respond(esc, response, length + 3);
         break;
@@ -1622,6 +1626,24 @@ static void test_bluejay_survives_a_second_power_cut(void) {
     }
 }
 
+/* A jump that cannot be read may be the only way back to the bootloader. */
+static void test_unreadable_jump_is_never_erased(void) {
+    make_blheli_image(blheli_image, bb21, 0x22, "#T_H_05#");
+    reset_bench(full_bank);
+    sim_esc_t *esc = fit_blheli(0, bb21, "#T_H_05#");
+    uint8_t jump[BLUEJAY_JUMP_SIZE];
+    make_jump(bb21->bootloader, jump);
+    memcpy(&esc->code[bb21->page_size], jump, sizeof(jump));
+    esc->unreadable = bb21->page_size;
+    esc_firmware_update_error_t error = ESC_FIRMWARE_UPDATE_ERROR_NONE;
+    bool modified = false;
+    assert(!flash_blheli(bb21, 1u << 0, &error, &modified));
+    assert(error == ESC_FIRMWARE_UPDATE_ERROR_VERIFY);
+    assert(memcmp(&esc->code[bb21->page_size], jump, sizeof(jump)) == 0);
+    esc->unreadable = 0;
+    assert(flash_blheli(bb21, 1u << 0, &error, &modified) && blheli_done(esc));
+}
+
 /* An older chip that we have no firmware for still has to return to its own. */
 static void test_unsupported_blheli_esc_is_started_again(void) {
     reset_bench(full_bank);
@@ -1769,6 +1791,7 @@ int main(void) {
     test_bluejay_survives_power_cuts();
     test_bluejay_survives_a_second_power_cut();
     test_unsupported_blheli_esc_is_started_again();
+    test_unreadable_jump_is_never_erased();
     puts("ESC bootloader tests passed");
     return 0;
 }

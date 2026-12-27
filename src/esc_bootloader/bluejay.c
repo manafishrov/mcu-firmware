@@ -57,12 +57,21 @@ static void make_jump(uint16_t target, uint8_t jump[BLUEJAY_JUMP_SIZE]) {
     jump[2] = (uint8_t)target;
 }
 
-static bool has_jump(uint8_t motor, uint16_t address, uint16_t target) {
+// Returns false if the ESC does not answer, which says nothing about the jump.
+static bool read_jump(uint8_t motor, uint16_t address, uint16_t target, bool *found) {
     uint8_t stored[BLUEJAY_JUMP_SIZE];
     uint8_t jump[BLUEJAY_JUMP_SIZE];
     make_jump(target, jump);
-    return wire_read(motor, address, stored, sizeof(stored)) &&
-           memcmp(stored, jump, sizeof(jump)) == 0;
+    if (!wire_read(motor, address, stored, sizeof(stored))) {
+        return false;
+    }
+    *found = memcmp(stored, jump, sizeof(jump)) == 0;
+    return true;
+}
+
+static bool has_jump(uint8_t motor, uint16_t address, uint16_t target) {
+    bool found = false;
+    return read_jump(motor, address, target, &found) && found;
 }
 
 static const bluejay_chip_t *find_chip(uint8_t signature) {
@@ -221,8 +230,14 @@ static bool finish_settings(uint8_t motor, const bluejay_chip_t *chip, const uin
 static bool hold_motor(uint8_t motor, const bluejay_chip_t *chip, const uint8_t *image,
                        esc_firmware_update_error_t *error) {
     uint16_t settings = settings_address(chip);
-    // Both jumps may be what brings the ESC back already, so never erase them here.
-    if (!has_jump(motor, settings, chip->bootloader)) {
+    bool found = false;
+    // Both jumps may be what brings the ESC back already, so never erase one that is
+    // there, or could be.
+    *error = ESC_FIRMWARE_UPDATE_ERROR_VERIFY;
+    if (!read_jump(motor, settings, chip->bootloader, &found)) {
+        return false;
+    }
+    if (!found) {
         // The old application still works without settings, and uses its defaults.
         uint8_t page[WIRE_CHUNK_SIZE];
         memset(page, BLUEJAY_ERASED, sizeof(page));
@@ -236,7 +251,11 @@ static bool hold_motor(uint8_t motor, const bluejay_chip_t *chip, const uint8_t 
         return false;
     }
     // While the first page is erased, the chip runs through it into the second.
-    if (!has_jump(motor, chip->page_size, chip->bootloader)) {
+    if (!read_jump(motor, chip->page_size, chip->bootloader, &found)) {
+        *error = ESC_FIRMWARE_UPDATE_ERROR_VERIFY;
+        return false;
+    }
+    if (!found) {
         uint8_t jump[BLUEJAY_JUMP_SIZE];
         make_jump(chip->bootloader, jump);
         return replace_page(motor, chip->page_size, jump, sizeof(jump), error);
