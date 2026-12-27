@@ -74,6 +74,7 @@ void multicore_launch_core1_with_stack(void (*entry)(void), uint32_t *stack, siz
 }
 void watchdog_enable(uint32_t delay, bool pause) {
     assert(delay == 1000 && pause);
+    watchdog_hw->scratch[4] = 0x6ab73121u;
 }
 void watchdog_update(void) {
     watchdog_calls++;
@@ -1091,6 +1092,24 @@ static void test_neutral_stall_service_only(void) {
     neutral_stall(2, false);
 }
 
+static void test_bootsel_during_recovery(void) {
+    core1_context_t ctx = {.next_tick = time_us_32()};
+    mock_recovery = true;
+    control_runtime_service();
+    clock_us += 200000;
+    unsigned before = watchdog_calls;
+    core1_wait_tick(&ctx);
+    assert(watchdog_calls == before + 1); /* Recovery still feeds the watchdog. */
+
+    /* USB reset on core0 starts a short watchdog countdown into BOOTSEL.
+     * Core1 continues ticking during those 10 ms. */
+    watchdog_hw->scratch[4] = 0xb007c0d3u;
+    for (unsigned tick = 0; tick < 6; ++tick) {
+        core1_wait_tick(&ctx);
+    }
+    assert(watchdog_calls == before + 1);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     init_runtime();
@@ -1100,6 +1119,7 @@ int main(int argc, char **argv) {
         puts("PASS " #name);                                                                       \
         return 0;                                                                                  \
     }
+    CASE(bootsel_during_recovery)
     CASE(staging)
     CASE(commit_ack_releases_control_immediately)
     CASE(protocol_neutral_wait_success)

@@ -20,6 +20,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 MOCKS = ROOT / "tests/control_runtime_mocks"
 SCENARIOS = (
+    "bootsel_during_recovery",
     "staging",
     "commit_ack_releases_control_immediately",
     "protocol_neutral_wait_success",

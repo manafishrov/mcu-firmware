@@ -150,6 +150,48 @@ int telemetry_enable_command(void) { return DSHOT_EXTENDED_TELEMETRY_ENABLE; }
             self.assertEqual(self.dll.sent_command(0), self.dll.telemetry_enable_command())
 
 
+class SessionDiscoveryTests(unittest.TestCase):
+    def test_same_protocol_restart_rediscovers_versions_only_when_idle(self):
+        main = (ROOT / "src/main.c").read_text()
+        start = main.index("static bool control_request_protocol(")
+        request = main[start:main.index("static bool control_protocol_ready(", start)]
+        harness = r'''
+#include <assert.h>
+#include "runtime_config.h"
+static bool esc_firmware_recovery_mode, uploading;
+static bool runtime_config_received = true, protocol_initialized = true;
+static int runtime_config_transition, neutral, discovery;
+#define RUNTIME_CONFIG_TRANSITION_NONE 0
+static mcu_runtime_config_t current_config = {THRUSTER_PROTOCOL_DSHOT, 300};
+static bool esc_firmware_update_receiving(void) { return uploading; }
+static void set_all_commands_neutral(void) { neutral = 1; }
+static void hold_neutral_before_switch(void) { assert(neutral); neutral = 2; }
+static void request_esc_firmware_versions_if_idle(void) { assert(neutral == 2); discovery++; }
+static void begin_runtime_config_apply(mcu_runtime_config_t c, uint8_t id) {
+    (void)c; (void)id; assert(false);
+}
+''' + request + r'''
+int main(void) {
+    uploading = true;
+    assert(!control_request_protocol(THRUSTER_PROTOCOL_DSHOT, 300));
+    uploading = false;
+    esc_firmware_recovery_mode = true;
+    assert(!control_request_protocol(THRUSTER_PROTOCOL_DSHOT, 300));
+    assert(!discovery);
+    esc_firmware_recovery_mode = false;
+    assert(control_request_protocol(THRUSTER_PROTOCOL_DSHOT, 300));
+    assert(discovery == 1);
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="pico-rediscovery-") as folder:
+            exe = Path(folder) / "check"
+            subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
+                "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src"),
+                "-x", "c", "-", "-o", str(exe)
+            ], input=harness, text=True, check=True)
+            subprocess.run([exe], check=True)
+
+
 class CurrentReportingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
