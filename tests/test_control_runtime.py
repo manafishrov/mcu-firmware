@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MOCKS = ROOT / "tests/control_runtime_mocks"
 SCENARIOS = (
     "bootsel_during_recovery",
+    "suspended_runtime_survives_a_long_block",
     "staging",
     "commit_ack_releases_control_immediately",
     "protocol_neutral_wait_success",
@@ -109,7 +110,24 @@ class ControlRuntimeTests(unittest.TestCase):
             r"control_runtime_extended_active\(\)\s*\|\|\s*"
             r"control_runtime_maintenance_latched\(\)",
         )
+        # A restarted Pi asks for capabilities first and must hear about recovery.
+        self.assertRegex(
+            config,
+            r"control_runtime_capabilities\(request\.request_id\);\s*"
+            r"if \(esc_firmware_recovery_mode\) \{[^}]*"
+            r"ESC_FIRMWARE_UPDATE_STATUS_RECOVERY_REQUIRED",
+        )
         self.assertRegex(source, r"control_runtime_receive_at\(control_buf,")
+        # Every ESC scan and flash blocks far longer than the watchdog allows.
+        self.assertRegex(
+            source,
+            r"static void stop_motors_for_esc_bootloaders\(bool was_recovery\) \{\s*"
+            r"(//[^\n]*\s*)*control_runtime_suspend\(\);",
+        )
+        for blocking in ("esc_bank_scan();", "esc_bank_flash(&job"):
+            before = source[: source.index(blocking)]
+            function = before[before.rindex("\nstatic ") :]
+            self.assertIn("stop_motors_for_esc_bootloaders(", function)
 
 
 def scenario_test(name):

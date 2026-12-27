@@ -28,8 +28,8 @@ ROV. Single binary supports two runtime-selectable ESC protocols: DShot
 - `tests/` — Unity tests (`test_*.c`), `mocks/`, `stubs/`, `support/`,
   `unity/`, and `test_startup_commands.py` (compiles the real startup function
   with recording C stubs), the standalone Bosch SPI/USB buffer emulators,
-  `test_am32_bootloader.c` (real ESC bank flasher against simulated AM32
-  bootloaders on a virtual one-wire UART), and
+  `test_esc_bootloader.c` (real ESC flasher against simulated AM32 and BLHeli
+  bootloaders on a virtual one-wire UART, with power cuts at every step), and
   `test_control_runtime.py` (real runtime/transport against a fake SDK),
   `test_control_smoke.py` (offline checks of bench evidence handling), and
   `test_build_identity.py` (CMake release/development metadata and real USB replies;
@@ -73,6 +73,12 @@ Pre-commit hook runs `clang-format` on staged files. Install once:
 
 - Keep DShot and PWM behind the runtime selector in `runtime_config.*`. Don't
   fork the codebase per protocol.
+- `src/esc_bootloader/` flashes ESCs: `wire.c` is the shared one-wire protocol,
+  `am32.c` and `bluejay.c` know one kind of ESC each, and `bank.c` handles all
+  eight. It never writes to an ESC whose board name differs from the image's,
+  unless the user named the board by hand, and it makes each ESC stay in its
+  bootloader until the flash is verified. Keep both: the wrong image can destroy
+  an ESC, and the second is what makes a power cut recoverable.
 - USB protocol lives in `usb_comm.*`. Changes here must be reflected in
   whatever host (firmware/app) consumes it.
 - Match existing C style; no warnings in `lint-check`.

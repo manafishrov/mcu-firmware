@@ -1,9 +1,9 @@
-#include "am32/bootloader.h"
 #include "control/runtime.h"
 #include "dshot/control.h"
 #include "dshot/current_sensing.h"
 #include "dshot/dshot.h"
 #include "dshot/telemetry_usb.h"
+#include "esc_bootloader/bank.h"
 #include "esc_firmware/update.h"
 #include "log.h"
 #include "motors.h"
@@ -425,6 +425,11 @@ static void handle_config_packet(uint8_t *config_buf) {
 
     if (request.command == MCU_CONTROL_COMMAND_GET_CONTROL_CAPABILITIES) {
         control_runtime_capabilities(request.request_id);
+        if (esc_firmware_recovery_mode) {
+            // A Pi that lost its journal learns only here that it must recover.
+            esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_RECOVERY_REQUIRED, UINT8_MAX,
+                                            ESC_FIRMWARE_UPDATE_ERROR_NONE, 1);
+        }
         return;
     }
     if (request.command == MCU_CONTROL_COMMAND_GET_INFO) {
@@ -545,7 +550,9 @@ static bool esc_firmware_commit_is_safe(bool recovery_transaction,
     return true;
 }
 
-static void prepare_for_esc_firmware_flash(bool was_recovery) {
+static void stop_motors_for_esc_bootloaders(bool was_recovery) {
+    // Scanning and flashing block for seconds to minutes.
+    control_runtime_suspend();
     // Discard telemetry accumulated while USB output was suspended so it
     // cannot delay bootloader progress statuses after COMMIT.
     if (dshot_initialized) {
@@ -563,12 +570,16 @@ static void prepare_for_esc_firmware_flash(bool was_recovery) {
     esc_firmware_recovery_mode = true;
 }
 
-static void finish_successful_esc_firmware_flash(void) {
-    esc_firmware_recovery_mode = false;
+static void resume_motors(void) {
     if (runtime_config_received) {
         init_current_protocol();
         protocol_initialized = true;
     }
+}
+
+static void finish_successful_esc_firmware_flash(void) {
+    esc_firmware_recovery_mode = false;
+    resume_motors();
     esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_COMPLETE, UINT8_MAX,
                                     ESC_FIRMWARE_UPDATE_ERROR_NONE,
                                     esc_firmware_update_image_size());
@@ -581,9 +592,10 @@ static void finish_failed_esc_firmware_flash(bool was_recovery, bool modified, u
                                              esc_firmware_update_error_t error) {
     bool recovery_required = was_recovery || modified;
     esc_firmware_recovery_mode = recovery_required;
-    if (!recovery_required && runtime_config_received) {
-        init_current_protocol();
-        protocol_initialized = true;
+    if (!recovery_required) {
+        // The ESC that was refused may hold incomplete firmware.
+        esc_bank_run_all(failed_motor);
+        resume_motors();
     }
     esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_FAILED, failed_motor, error,
                                     recovery_required ? 1u : 0u);
@@ -601,18 +613,45 @@ static void commit_esc_firmware_update(esc_firmware_update_error_t *error) {
     }
 
     bool was_recovery = esc_firmware_recovery_mode || recovery_transaction;
-    prepare_for_esc_firmware_flash(was_recovery);
+    stop_motors_for_esc_bootloaders(was_recovery);
 
     uint8_t failed_motor = UINT8_MAX;
     bool modified = false;
-    bool flashed =
-        am32_bootloader_flash_all(esc_firmware_update_image(), esc_firmware_update_image_size(),
-                                  error, &failed_motor, &modified);
+    const esc_job_t job = {
+        .image = esc_firmware_update_image(),
+        .image_size = esc_firmware_update_image_size(),
+        .engine = esc_firmware_update_engine(),
+        .chosen_by_hand = esc_firmware_update_chosen_by_hand(),
+        .motor_mask = esc_firmware_update_motor_mask(),
+    };
+    bool flashed = esc_bank_flash(&job, error, &failed_motor, &modified);
     if (flashed) {
         finish_successful_esc_firmware_flash();
     } else {
         finish_failed_esc_firmware_flash(was_recovery, modified, failed_motor, *error);
     }
+    esc_firmware_update_reset();
+}
+
+static void scan_escs(bool recovery_request) {
+    bool recovery = esc_firmware_recovery_mode || recovery_request;
+    if (!recovery && !runtime_dshot_ready()) {
+        fail_esc_firmware_update(ESC_FIRMWARE_UPDATE_ERROR_NOT_DSHOT, 0);
+        return;
+    }
+    if (runtime_config_received && !all_commands_neutral()) {
+        fail_esc_firmware_update(ESC_FIRMWARE_UPDATE_ERROR_THRUSTERS_ACTIVE, 0);
+        return;
+    }
+    stop_motors_for_esc_bootloaders(recovery);
+    esc_bank_scan();
+    esc_firmware_recovery_mode = recovery;
+    if (!recovery) {
+        esc_bank_run_all(UINT8_MAX);
+        resume_motors();
+    }
+    esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_SCAN_COMPLETE, UINT8_MAX,
+                                    ESC_FIRMWARE_UPDATE_ERROR_NONE, 0);
     esc_firmware_update_reset();
 }
 
@@ -640,6 +679,12 @@ static void handle_esc_firmware_control_packet(const uint8_t *packet) {
         esc_firmware_update_send_status(ESC_FIRMWARE_UPDATE_STATUS_RECEIVED, UINT8_MAX,
                                         ESC_FIRMWARE_UPDATE_ERROR_NONE,
                                         esc_firmware_update_received_size());
+        return;
+    }
+
+    if (command == ESC_FIRMWARE_UPDATE_COMMAND_SCAN ||
+        command == ESC_FIRMWARE_UPDATE_COMMAND_RECOVER_SCAN) {
+        scan_escs(command == ESC_FIRMWARE_UPDATE_COMMAND_RECOVER_SCAN);
         return;
     }
 

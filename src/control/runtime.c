@@ -245,6 +245,11 @@ static bool core0_stalled(uint32_t now) {
            age_us(now, load_shared(&core0_heartbeat)) > OUTPUT_TIMEOUT_US;
 }
 
+void control_runtime_suspend(void) {
+    /* Otherwise core1 stops feeding the watchdog after 100 ms. */
+    store_shared(&maintenance, 1);
+}
+
 void control_runtime_check_stall(void) {
     if (core0_stalled(now_us())) {
         store_shared(&safety_latched, 1);

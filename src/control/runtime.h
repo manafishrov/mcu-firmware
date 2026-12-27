@@ -25,6 +25,9 @@ void control_runtime_legacy_input_at(const uint16_t motors[8], uint32_t received
 void control_runtime_get_motors(uint16_t motors[8]);
 void control_runtime_output_serviced(void);
 void control_runtime_inhibit(void);
+/* Call before core0 stops servicing the runtime for long, with its outputs off.
+   The next control_runtime_service publishes the real state again. */
+void control_runtime_suspend(void);
 bool control_runtime_output_permitted(void);
 bool control_runtime_extended_active(void);
 bool control_runtime_maintenance_latched(void);

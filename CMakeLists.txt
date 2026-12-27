@@ -54,7 +54,10 @@ add_executable(${FIRMWARE_EXE_NAME}
     src/usb_comm.c
     src/log.c
     src/esc_firmware/update.c
-    src/am32/bootloader.c
+    src/esc_bootloader/am32.c
+    src/esc_bootloader/bank.c
+    src/esc_bootloader/bluejay.c
+    src/esc_bootloader/wire.c
     src/pwm/pwm.c
     src/pwm/control.c
     src/dshot/dshot.c

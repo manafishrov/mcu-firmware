@@ -1110,6 +1110,27 @@ static void test_bootsel_during_recovery(void) {
     assert(watchdog_calls == before + 1);
 }
 
+/* Scanning and flashing ESCs keep core0 away for seconds to minutes. */
+static void test_suspended_runtime_survives_a_long_block(void) {
+    core1_context_t ctx = {.next_tick = time_us_32()};
+    control_runtime_service();
+    clock_us += 200000;
+    unsigned before = watchdog_calls;
+    core1_wait_tick(&ctx);
+    assert(watchdog_calls == before); /* A stuck core0 has to end in a reset. */
+
+    control_runtime_service();
+    control_runtime_suspend();
+    for (unsigned second = 0; second < 30; ++second) {
+        clock_us += 1000000;
+        before = watchdog_calls;
+        core1_wait_tick(&ctx);
+        assert(watchdog_calls == before + 1);
+    }
+    control_runtime_service();
+    assert(!load_shared(&maintenance) && !load_shared(&safety_latched));
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     init_runtime();
@@ -1120,6 +1141,7 @@ int main(int argc, char **argv) {
         return 0;                                                                                  \
     }
     CASE(bootsel_during_recovery)
+    CASE(suspended_runtime_survives_a_long_block)
     CASE(staging)
     CASE(commit_ack_releases_control_immediately)
     CASE(protocol_neutral_wait_success)
